@@ -1,0 +1,15 @@
+build/
+refs/
+reflex 2 dll/
+ngx_logs/
+CHECKPOINT.md
+*.log
+*.bmp
+*.dll
+*.exe
+*.lib
+*.exp
+*.pdb
+*.obj
+*.dxil
+*.spv

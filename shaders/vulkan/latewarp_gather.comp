@@ -1,0 +1,42 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Fast single-pass gather warp for small camera rotations (< 2 deg).
+// Zero scatter buffer, zero atomics, zero noise.
+
+#include "latewarp_common.glsl"
+
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D rw_Output;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void main()
+{
+    ivec2 dstPx = ivec2(gl_GlobalInvocationID.xy);
+    if (dstPx.x >= int(cb.outputSize.x) || dstPx.y >= int(cb.outputSize.y)) {
+        return;
+    }
+
+    vec2 dstUv = (vec2(dstPx) + 0.5) * cb.invOutputSize;
+    if (isNoWarp(dstPx)) {
+        imageStore(rw_Output, dstPx, vec4(compositeOutput(dstPx, dstUv, false), 1.0));
+        return;
+    }
+
+    float rawDepth = textureLod(sampler2D(t_Depth, s_PointClamp), dstUv, 0.0).r;
+    vec4 targetClip = vec4(uvToNdc(dstUv), rawDepth, 1.0);
+    vec4 renderedClip = mulRowVec(targetClip, cb.targetToRenderedRow);
+
+    if (!clipInViewVolume(renderedClip)) {
+        imageStore(rw_Output, dstPx, vec4(compositeOutput(dstPx, dstUv, false), 1.0));
+        return;
+    }
+
+    vec2 srcUv = ndcToUv(renderedClip.xy / renderedClip.w);
+    ivec2 srcPx = ivec2(srcUv * vec2(cb.outputSize));
+    bool valid = inBounds01(srcUv) && !isNoWarp(srcPx);
+
+    vec3 color = compositeOutput(dstPx, srcUv, valid);
+    imageStore(rw_Output, dstPx, vec4(color, 1.0));
+}

@@ -1,0 +1,166 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Universal 32-bit resolve pass (Vulkan 1.1): generation-stamped read,
+// geometric-step radial inpainting, LUT edge dither, and direct integer texel loads.
+
+#include "latewarp_common.glsl"
+
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D rw_Output;
+layout(set = 0, binding = 9, std430) readonly buffer ScatterBuffer32 {
+    uint data[];
+} b_Scatter32;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+const vec2 kDir16[16] = vec2[16](
+    vec2( 1.0000,  0.0000), vec2( 0.9239,  0.3827), vec2( 0.7071,  0.7071), vec2( 0.3827,  0.9239),
+    vec2( 0.0000,  1.0000), vec2(-0.3827,  0.9239), vec2(-0.7071,  0.7071), vec2(-0.9239,  0.3827),
+    vec2(-1.0000,  0.0000), vec2(-0.9239, -0.3827), vec2(-0.7071, -0.7071), vec2(-0.3827, -0.9239),
+    vec2( 0.0000, -1.0000), vec2( 0.3827, -0.9239), vec2( 0.7071, -0.7071), vec2( 0.9239, -0.3827)
+);
+
+uint hashU32(uvec2 p, uint seed)
+{
+    uint h = p.x * 374761393u + p.y * 668265263u + seed * 2246822519u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
+}
+
+uint loadDepthKey(ivec2 px)
+{
+    if (px.x < 0 || px.y < 0 || px.x >= int(cb.outputSize.x) || px.y >= int(cb.outputSize.y)) {
+        return 0u;
+    }
+    uint key = b_Scatter32.data[uint(px.y) * cb.outputSize.x + uint(px.x)];
+    return isCurrentGen(key) ? key : 0u;
+}
+
+uvec2 loadSrcPx(ivec2 px, uint planeOffset)
+{
+    return unpackScatterCoord(b_Scatter32.data[planeOffset + uint(px.y) * cb.outputSize.x + uint(px.x)]);
+}
+
+vec3 compositePx(ivec2 dstPx, ivec2 srcPx, bool warped)
+{
+    vec3 hudlessSrc = warped
+        ? texelFetch(t_Hudless, srcPx, 0).rgb
+        : texelFetch(t_Hudless, dstPx, 0).rgb;
+    vec4 ui = ((cb.flags & FLAG_HAS_UI) != 0u) ? texelFetch(t_UI, dstPx, 0) : vec4(0.0);
+    if (cb.compositeMode == 1u) {
+        vec3 bb = texelFetch(t_Backbuffer, dstPx, 0).rgb;
+        if (!warped) {
+            return bb;
+        }
+        vec3 hudlessDst = texelFetch(t_Hudless, dstPx, 0).rgb;
+        return clampBackbufferDelta(bb + (hudlessSrc - hudlessDst) * (1.0 - ui.a));
+    }
+    vec3 uiRgb = ((cb.flags & FLAG_PREMUL_UI_ALPHA) != 0u) ? ui.rgb : (ui.rgb * ui.a);
+    return hudlessSrc * (1.0 - ui.a) + uiRgb;
+}
+
+vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
+{
+    const ivec2 cardDirs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+    const int cardSteps[5] = int[5](1, 2, 4, 8, 16);
+    const ivec2 diagDirs[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+    const int diagSteps[4] = int[4](1, 3, 7, 14);
+
+    vec3 sumColor = vec3(0.0);
+    float sumWeight = 0.0;
+    uint cardHits = 0u;
+
+    for (int d = 0; d < 4; ++d) {
+        for (int s = 0; s < 5; ++s) {
+            int step = cardSteps[s];
+            ivec2 q = dstPx + cardDirs[d] * step;
+            uint key = loadDepthKey(q);
+            if (key != 0u) {
+                if ((key & 1u) == 0u) {
+                    uvec2 srcPx = loadSrcPx(q, planeOffset);
+                    float w = 1.0 / float(step);
+                    sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                    sumWeight += w;
+                    cardHits++;
+                }
+                break;
+            }
+        }
+    }
+
+    if (cardHits == 1u) {
+        for (int d = 0; d < 4; ++d) {
+            for (int s = 0; s < 4; ++s) {
+                int step = diagSteps[s];
+                ivec2 q = dstPx + diagDirs[d] * step;
+                uint key = loadDepthKey(q);
+                if (key != 0u) {
+                    if ((key & 1u) == 0u) {
+                        uvec2 srcPx = loadSrcPx(q, planeOffset);
+                        float w = 0.70710678 / float(step);
+                        sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                        sumWeight += w;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if (sumWeight > 1e-5) {
+        vec3 base = sumColor / sumWeight;
+        vec4 ui = ((cb.flags & FLAG_HAS_UI) != 0u) ? texelFetch(t_UI, dstPx, 0) : vec4(0.0);
+        if (cb.compositeMode == 1u) {
+            vec3 bb = texelFetch(t_Backbuffer, dstPx, 0).rgb;
+            vec3 hudlessDst = texelFetch(t_Hudless, dstPx, 0).rgb;
+            return clampBackbufferDelta(bb + (base - hudlessDst) * (1.0 - ui.a));
+        }
+        vec3 uiRgb = ((cb.flags & FLAG_PREMUL_UI_ALPHA) != 0u) ? ui.rgb : (ui.rgb * ui.a);
+        return base * (1.0 - ui.a) + uiRgb;
+    }
+
+    return compositePx(dstPx, dstPx, false);
+}
+
+void main()
+{
+    ivec2 dstPx = ivec2(gl_GlobalInvocationID.xy);
+    if (dstPx.x >= int(cb.outputSize.x) || dstPx.y >= int(cb.outputSize.y)) {
+        return;
+    }
+
+    if (isNoWarp(dstPx)) {
+        imageStore(rw_Output, dstPx, vec4(compositePx(dstPx, dstPx, false), 1.0));
+        return;
+    }
+
+    uint planeOffset = cb.outputSize.x * cb.outputSize.y;
+    uint key = loadDepthKey(dstPx);
+    if (key == 0u) {
+        vec3 color = (cb.holeFillMode == 2u)
+            ? inpaintHole(dstPx, planeOffset)
+            : compositePx(dstPx, dstPx, false);
+        imageStore(rw_Output, dstPx, vec4(color, 1.0));
+        return;
+    }
+
+    if ((key & 1u) != 0u) {
+        imageStore(rw_Output, dstPx, vec4(compositePx(dstPx, dstPx, false), 1.0));
+        return;
+    }
+
+    if (cb.holeFillMode == 1u) {
+        uint h0 = hashU32(uvec2(dstPx), cb.noiseSeed);
+        vec2 dir = kDir16[h0 & 15u];
+        float r = float((h0 >> 4u) & 0xFFFFu) * (1.0 / 65535.0) * cb.ditherRadiusPx;
+        ivec2 off = ivec2(round(dir * r));
+        if (loadDepthKey(dstPx + off) == 0u || loadDepthKey(dstPx - off) == 0u) {
+            imageStore(rw_Output, dstPx, vec4(compositePx(dstPx, dstPx, false), 1.0));
+            return;
+        }
+    }
+
+    uvec2 srcPx = loadSrcPx(dstPx, planeOffset);
+    imageStore(rw_Output, dstPx, vec4(compositePx(dstPx, ivec2(srcPx), true), 1.0));
+}

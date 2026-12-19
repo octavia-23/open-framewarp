@@ -1,0 +1,200 @@
+cmake_minimum_required(VERSION 3.20)
+project(open_reflex LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(OPEN_REFLEX_BUILD_TESTS "Build open-reflex unit and invariant tests" ON)
+option(OPEN_REFLEX_BUILD_VULKAN "Build Vulkan runtime backend and GPU selftest" ON)
+option(OPEN_REFLEX_BUILD_DX12 "Build D3D12 runtime backend, provider DLL, and GPU selftest" ON)
+set(OPEN_REFLEX_VULKAN_INCLUDE_DIR "" CACHE PATH "Path to Vulkan headers (contains vulkan/vulkan.h)")
+set(OPEN_REFLEX_GLSLC "" CACHE FILEPATH "Path to glslc shader compiler")
+set(OPEN_REFLEX_DXC "" CACHE FILEPATH "Path to dxc HLSL shader compiler")
+set(OPEN_REFLEX_NGX_SDK_DIR "" CACHE PATH "Optional path to public NGX SDK (for black-box bench_vs_ngx only)")
+
+add_library(open_reflex_core STATIC
+    src/math.cpp
+    src/frame_warp.cpp
+    src/latency_pacer.cpp
+)
+target_include_directories(open_reflex_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+if(MSVC)
+    target_compile_options(open_reflex_core PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(open_reflex_core PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(OPEN_REFLEX_BUILD_VULKAN AND OPEN_REFLEX_VULKAN_INCLUDE_DIR)
+    add_library(open_reflex_vulkan STATIC
+        src/vulkan_backend.cpp
+    )
+    target_include_directories(open_reflex_vulkan PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${OPEN_REFLEX_VULKAN_INCLUDE_DIR}
+    )
+    target_link_libraries(open_reflex_vulkan PUBLIC open_reflex_core)
+    if(MSVC)
+        target_compile_options(open_reflex_vulkan PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(open_reflex_vulkan PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
+if(WIN32 AND OPEN_REFLEX_BUILD_DX12 AND OPEN_REFLEX_DXC)
+    set(DXIL_DIR "${CMAKE_CURRENT_BINARY_DIR}/dxil")
+    file(MAKE_DIRECTORY "${DXIL_DIR}")
+    set(HLSL_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/dx12")
+    set(DXIL_HEADERS)
+    foreach(SH gather scatter resolve scatter32_depth scatter32_coord resolve32)
+        set(DXIL_FILE "${DXIL_DIR}/latewarp_${SH}.dxil")
+        set(HDR_FILE "${DXIL_DIR}/latewarp_${SH}_dxil.h")
+        if(SH STREQUAL "scatter" OR SH STREQUAL "resolve")
+            set(HLSL_PROFILE "cs_6_6")
+        else()
+            set(HLSL_PROFILE "cs_6_0")
+        endif()
+        add_custom_command(
+            OUTPUT "${DXIL_FILE}"
+            COMMAND "${OPEN_REFLEX_DXC}" -T "${HLSL_PROFILE}" -E main -O3 -I "${HLSL_SRC_DIR}" "${HLSL_SRC_DIR}/latewarp_${SH}.hlsl" -Fo "${DXIL_FILE}"
+            DEPENDS "${HLSL_SRC_DIR}/latewarp_${SH}.hlsl" "${HLSL_SRC_DIR}/latewarp_common.hlsli"
+            COMMENT "Compiling latewarp_${SH}.hlsl (${HLSL_PROFILE})..."
+        )
+        add_custom_command(
+            OUTPUT "${HDR_FILE}"
+            COMMAND "${CMAKE_COMMAND}"
+                -DINPUT_FILE="${DXIL_FILE}"
+                -DOUTPUT_FILE="${HDR_FILE}"
+                -DSYMBOL_NAME="g_latewarp_${SH}_dxil"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+            DEPENDS "${DXIL_FILE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+            COMMENT "Embedding latewarp_${SH}.dxil..."
+        )
+        list(APPEND DXIL_HEADERS "${HDR_FILE}")
+    endforeach()
+    add_custom_target(open_reflex_dxil DEPENDS ${DXIL_HEADERS})
+
+    add_library(open_reflex_dx12 STATIC
+        src/dx12_backend.cpp
+    )
+    target_include_directories(open_reflex_dx12 PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(open_reflex_dx12 PUBLIC open_reflex_core d3d12 dxgi)
+    if(MSVC)
+        target_compile_options(open_reflex_dx12 PRIVATE /W4 /permissive-)
+    endif()
+
+    add_library(open_latewarp_provider SHARED
+        src/latewarp_provider.cpp
+    )
+    add_dependencies(open_latewarp_provider open_reflex_dxil)
+    target_include_directories(open_latewarp_provider PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${DXIL_DIR}
+    )
+    target_compile_definitions(open_latewarp_provider PRIVATE OPEN_REFLEX_PROVIDER_EXPORTS)
+    target_link_libraries(open_latewarp_provider PRIVATE open_reflex_dx12)
+    if(MSVC)
+        target_compile_options(open_latewarp_provider PRIVATE /W4 /permissive-)
+    endif()
+endif()
+
+if(OPEN_REFLEX_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_open_reflex tests/test_open_reflex.cpp)
+    target_link_libraries(test_open_reflex PRIVATE open_reflex_core)
+    if(MSVC)
+        target_compile_options(test_open_reflex PRIVATE /W4 /permissive-)
+    else()
+        target_compile_options(test_open_reflex PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME test_open_reflex COMMAND test_open_reflex)
+
+    if(OPEN_REFLEX_BUILD_VULKAN AND TARGET open_reflex_vulkan AND OPEN_REFLEX_GLSLC)
+        set(SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+        file(MAKE_DIRECTORY "${SPV_DIR}")
+        set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders/vulkan")
+        set(SPV_OUTS)
+        foreach(SH latewarp_gather.comp latewarp_scatter.comp latewarp_resolve.comp latewarp_scatter32_depth.comp latewarp_scatter32_coord.comp latewarp_resolve32.comp)
+            set(SPV_FILE "${SPV_DIR}/${SH}.spv")
+            if(SH STREQUAL "latewarp_scatter.comp" OR SH STREQUAL "latewarp_resolve.comp")
+                set(GLSL_ENV "vulkan1.2")
+            else()
+                set(GLSL_ENV "vulkan1.1")
+            endif()
+            add_custom_command(
+                OUTPUT "${SPV_FILE}"
+                COMMAND "${OPEN_REFLEX_GLSLC}" --target-env=${GLSL_ENV} -O -I "${SHADER_SRC_DIR}" "${SHADER_SRC_DIR}/${SH}" -o "${SPV_FILE}"
+                DEPENDS "${SHADER_SRC_DIR}/${SH}" "${SHADER_SRC_DIR}/latewarp_common.glsl"
+                COMMENT "Compiling ${SH} to SPIR-V (${GLSL_ENV})..."
+            )
+            list(APPEND SPV_OUTS "${SPV_FILE}")
+        endforeach()
+        add_custom_target(open_reflex_spirv DEPENDS ${SPV_OUTS})
+
+        add_executable(test_vulkan_warp_selftest tests/test_vulkan_warp_selftest.cpp)
+        add_dependencies(test_vulkan_warp_selftest open_reflex_spirv)
+        target_link_libraries(test_vulkan_warp_selftest PRIVATE open_reflex_vulkan)
+        target_compile_definitions(test_vulkan_warp_selftest PRIVATE
+            OPEN_REFLEX_SPV_DIR="${SPV_DIR}"
+        )
+        if(MSVC)
+            target_compile_options(test_vulkan_warp_selftest PRIVATE /W4 /permissive-)
+        else()
+            target_compile_options(test_vulkan_warp_selftest PRIVATE -Wall -Wextra -Wpedantic)
+        endif()
+        add_test(NAME test_vulkan_warp_selftest COMMAND test_vulkan_warp_selftest)
+        set_tests_properties(test_vulkan_warp_selftest PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+
+    if(WIN32 AND TARGET open_latewarp_provider)
+        add_executable(test_dx12_warp_selftest tests/test_dx12_warp_selftest.cpp)
+        add_dependencies(test_dx12_warp_selftest open_latewarp_provider open_reflex_dxil)
+        target_link_libraries(test_dx12_warp_selftest PRIVATE open_reflex_dx12)
+        target_compile_definitions(test_dx12_warp_selftest PRIVATE
+            OPEN_REFLEX_DXIL_DIR="${DXIL_DIR}"
+        )
+        if(MSVC)
+            target_compile_options(test_dx12_warp_selftest PRIVATE /W4 /permissive-)
+        endif()
+        add_test(NAME test_dx12_warp_selftest COMMAND test_dx12_warp_selftest)
+        set_tests_properties(test_dx12_warp_selftest PROPERTIES SKIP_RETURN_CODE 77)
+
+        if(OPEN_REFLEX_NGX_SDK_DIR AND EXISTS "${OPEN_REFLEX_NGX_SDK_DIR}/include/nvsdk_ngx.h")
+            add_executable(bench_vs_ngx EXCLUDE_FROM_ALL tests/bench_vs_ngx.cpp)
+            add_dependencies(bench_vs_ngx open_reflex_dxil)
+            target_include_directories(bench_vs_ngx PRIVATE "${OPEN_REFLEX_NGX_SDK_DIR}/include")
+            target_link_libraries(bench_vs_ngx PRIVATE open_reflex_dx12 "${OPEN_REFLEX_NGX_SDK_DIR}/lib/Windows_x86_64/nvsdk_ngx_d.lib")
+            target_compile_definitions(bench_vs_ngx PRIVATE OPEN_REFLEX_DXIL_DIR="${DXIL_DIR}")
+            if(MSVC)
+                target_compile_options(bench_vs_ngx PRIVATE /W4 /permissive-)
+            endif()
+        endif()
+    endif()
+endif()
+
+message(STATUS "=== Open Reflex Configuration Summary ===")
+message(STATUS "  Core library & CPU tests : ON")
+if(TARGET open_reflex_vulkan)
+    if(TARGET test_vulkan_warp_selftest)
+        message(STATUS "  Vulkan backend           : ON (library + SPIR-V + selftest)")
+    else()
+        message(STATUS "  Vulkan backend           : PARTIAL (library only; set -DOPEN_REFLEX_GLSLC=... for shaders/tests)")
+    endif()
+else()
+    message(STATUS "  Vulkan backend           : OFF (set -DOPEN_REFLEX_VULKAN_INCLUDE_DIR=... and -DOPEN_REFLEX_GLSLC=...)")
+endif()
+if(TARGET open_reflex_dx12)
+    message(STATUS "  DX12 backend & provider  : ON (library + DXIL + open_latewarp_provider.dll)")
+else()
+    message(STATUS "  DX12 backend & provider  : OFF (Windows only; set -DOPEN_REFLEX_DXC=...)")
+endif()
+if(TARGET bench_vs_ngx)
+    message(STATUS "  bench_vs_ngx (optional)  : ENABLED (EXCLUDE_FROM_ALL)")
+else()
+    message(STATUS "  bench_vs_ngx (optional)  : OFF")
+endif()
+message(STATUS "=========================================")

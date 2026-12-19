@@ -1,0 +1,84 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Universal 32-bit scatter pass 2 (Vulkan 1.1): barrier-free generation-stamped
+// race-free deterministic depth-winner coord store.
+
+#include "latewarp_common.glsl"
+
+layout(set = 0, binding = 9, std430) buffer ScatterBuffer32 {
+    uint data[];
+} b_Scatter32;
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+void writeCoordIfWinner(ivec2 px, uint depthKey, uint packedCoord, uint planeOffset)
+{
+    if (px.x < 0 || px.y < 0 || px.x >= int(cb.outputSize.x) || px.y >= int(cb.outputSize.y)) {
+        return;
+    }
+    uint idx = uint(px.y) * cb.outputSize.x + uint(px.x);
+    if (b_Scatter32.data[idx] == depthKey) {
+        atomicMax(b_Scatter32.data[planeOffset + idx], packedCoord);
+    }
+}
+
+void main()
+{
+    ivec2 depthPx = ivec2(gl_GlobalInvocationID.xy);
+    if (depthPx.x >= int(cb.depthSize.x) || depthPx.y >= int(cb.depthSize.y)) {
+        return;
+    }
+
+    uint planeOffset = cb.outputSize.x * cb.outputSize.y;
+    vec2 invDepthSize = 1.0 / vec2(cb.depthSize);
+    vec2 srcUv = (vec2(depthPx) + 0.5) * invDepthSize;
+    uvec2 srcOutPx = uvec2(clamp(srcUv * vec2(cb.outputSize), vec2(0.0), vec2(cb.outputSize) - 1.0));
+    uint packedCoord = packScatterCoord(srcOutPx);
+    float rawDepth = texelFetch(t_Depth, depthPx, 0).r;
+
+    if (isNoWarp(ivec2(srcOutPx))) {
+        writeCoordIfWinner(ivec2(srcOutPx), packDepthKey(rawDepth, true), packedCoord, planeOffset);
+        return;
+    }
+
+    vec4 renderedClip = vec4(uvToNdc(srcUv), rawDepth, 1.0);
+    vec4 targetClip = mulRowVec(renderedClip, cb.renderedToTargetRow);
+    if (!clipInViewVolume(targetClip)) {
+        return;
+    }
+    vec2 dstUv = ndcToUv(targetClip.xy / targetClip.w);
+    if (!inBounds01(dstUv)) {
+        return;
+    }
+
+    vec2 dstF = dstUv * vec2(cb.outputSize);
+    ivec2 dstPx = ivec2(dstF);
+    uint depthKey = packDepthKey(rawDepth, false);
+    writeCoordIfWinner(dstPx, depthKey, packedCoord, planeOffset);
+
+    bool stretchX = false;
+    bool stretchY = false;
+    if (depthPx.x + 1 < int(cb.depthSize.x)) {
+        float dR = texelFetch(t_Depth, depthPx + ivec2(1, 0), 0).r;
+        vec2 uvR = (vec2(depthPx + ivec2(1, 0)) + 0.5) * invDepthSize;
+        vec4 clipR = mulRowVec(vec4(uvToNdc(uvR), dR, 1.0), cb.renderedToTargetRow);
+        if (clipInViewVolume(clipR) && abs(ndcToUv(clipR.xy / clipR.w).x * float(cb.outputSize.x) - dstF.x) > 1.05) {
+            stretchX = true;
+            writeCoordIfWinner(dstPx + ivec2(1, 0), depthKey, packedCoord, planeOffset);
+        }
+    }
+    if (depthPx.y + 1 < int(cb.depthSize.y)) {
+        float dD = texelFetch(t_Depth, depthPx + ivec2(0, 1), 0).r;
+        vec2 uvD = (vec2(depthPx + ivec2(0, 1)) + 0.5) * invDepthSize;
+        vec4 clipD = mulRowVec(vec4(uvToNdc(uvD), dD, 1.0), cb.renderedToTargetRow);
+        if (clipInViewVolume(clipD) && abs(ndcToUv(clipD.xy / clipD.w).y * float(cb.outputSize.y) - dstF.y) > 1.05) {
+            stretchY = true;
+            writeCoordIfWinner(dstPx + ivec2(0, 1), depthKey, packedCoord, planeOffset);
+        }
+    }
+    if (stretchX && stretchY) {
+        writeCoordIfWinner(dstPx + ivec2(1, 1), depthKey, packedCoord, planeOffset);
+    }
+}
