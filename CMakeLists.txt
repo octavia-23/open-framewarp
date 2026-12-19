@@ -211,7 +211,7 @@ if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
         ${OVERLAY_DXIL_DIR}
     )
     target_compile_definitions(open-framewarp-overlay PRIVATE NOMINMAX)
-    target_link_libraries(open-framewarp-overlay PRIVATE d3d12 d3d11 dxgi windowsapp)
+    target_link_libraries(open-framewarp-overlay PRIVATE d3d12 d3d11 dxgi dwmapi windowsapp)
     if(MSVC)
         target_compile_options(open-framewarp-overlay PRIVATE /W4 /EHsc)
     endif()

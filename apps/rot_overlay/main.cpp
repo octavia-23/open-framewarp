@@ -4,6 +4,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dwmapi.h>
 #include <winrt/base.h>
 
 #include <algorithm>
@@ -15,6 +16,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using namespace rot_overlay;
@@ -41,6 +43,24 @@ std::wstring utf8ToWide(const char* s)
     std::wstring out(static_cast<size_t>(n - 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), n);
     return out;
+}
+
+std::string wideToUtf8(const std::wstring& s)
+{
+    if (s.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+bool getVisibleWindowRect(HWND hwnd, RECT& out)
+{
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &out, sizeof(out)))) {
+        return true;
+    }
+    return GetWindowRect(hwnd, &out) != FALSE;
 }
 
 bool isCursorVisible()
@@ -102,8 +122,8 @@ int runSelftest(bool lowPower)
         std::cerr << "FAIL: DX12 init: " << dx.lastError() << "\n";
         return 1;
     }
-    std::wcout << L"=== Open Framewarp Pure-Rotation Overlay Selftest (1920x1080) ===\n";
-    std::wcout << L"GPU: " << dx.adapterName() << L"\n";
+    std::cout << "=== Open Framewarp Pure-Rotation Overlay Selftest (1920x1080) ===\n";
+    std::cout << "GPU: " << wideToUtf8(dx.adapterName()) << "\n";
 
     const uint32_t W = 1920, H = 1080;
     const size_t pxCount = static_cast<size_t>(W) * H;
@@ -197,6 +217,70 @@ int runSelftest(bool lowPower)
     const size_t ei = (static_cast<size_t>(200) * W + (W - 2)) * 4;
     check(out[ei + 0] == 0 && out[ei + 1] == 0 && out[ei + 2] == 0, "exposed border is black when clampBorder=false");
 
+    // 3. Quantitative 20 FPS / 30 FPS / 2x-4x MFG tracking-error simulation (step flick + continuous pan).
+    // Measures mean residual angle error (deg) between true mouse angle and displayed frame angle.
+    {
+        auto simMode = [&](double baseFps, int mfgMult, double renderPipeMs, bool useDelayLock, double paramMs) {
+            MouseTracker sim;
+            sim.setDegPerCount(0.05);
+            sim.setDelayLocked(useDelayLock);
+            if (useDelayLock) sim.setDelayMs(paramMs);
+            else sim.setDecayMs(paramMs);
+
+            const double dt = 0.001; // 1 kHz mouse + 240 Hz present sampling
+            const double framePeriod = 1.0 / baseFps;
+            // Effective delay = base render pipeline + (mfgMult - 1) interpolation frames.
+            const double totalDelay = (renderPipeMs * 0.001) + static_cast<double>(mfgMult - 1) * framePeriod;
+            std::vector<double> trueAngle(2001, 0.0);
+            double cumDeg = 0.0;
+            double absErrSum = 0.0;
+            double maxOvershoot = 0.0;
+            int nEval = 0;
+
+            for (int ms = 0; ms <= 2000; ++ms) {
+                const double t = ms * dt;
+                // Realistic sharp flick at t=0.5s (100 counts = 5 deg over 50 ms) then hold + steady pan 1.0..1.5s.
+                int dx = 0;
+                if (ms >= 500 && ms < 550) dx = 2;       // 100 counts/s * 0.05 = 5 deg flick
+                else if (ms >= 1000 && ms < 1500) dx = 1; // smooth pan
+                cumDeg += dx * 0.05;
+                trueAngle[static_cast<size_t>(ms)] = cumDeg;
+                if (dx != 0) sim.injectSample(t, dx, 0);
+
+                if (ms >= 400 && (ms % 4 == 0)) { // ~250 Hz overlay present
+                    const double gameSampleT = t - totalDelay;
+                    const int gIdx = std::clamp(static_cast<int>(std::lround(gameSampleT * 1000.0)), 0, ms);
+                    const double displayedGameDeg = trueAngle[static_cast<size_t>(gIdx)];
+                    double warpDeg = 0.0;
+                    if (paramMs >= 0.0) {
+                        warpDeg = sim.sampleWarpDelta(t).yawRad * (180.0 / kPi);
+                    }
+                    const double shownDeg = displayedGameDeg + warpDeg;
+                    const double err = shownDeg - cumDeg; // >0 = overshoot/rubber-band, <0 = lag
+                    absErrSum += std::fabs(err);
+                    if (err > maxOvershoot) maxOvershoot = err;
+                    ++nEval;
+                }
+            }
+            return std::pair<double, double>{absErrSum / nEval, maxOvershoot};
+        };
+
+        std::cout << "\n[Test 5] Simulated 20/30 FPS + MFG tracking error (lower mean err = snappier):\n";
+        for (auto [fps, mfg, pipe] : std::vector<std::tuple<double,int,double>>{
+                 {20.0, 1, 50.0}, {30.0, 1, 33.3}, {30.0, 2, 33.3}, {30.0, 4, 33.3}}) {
+            const double totalMs = pipe + static_cast<double>(mfg - 1) * (1000.0 / fps);
+            const auto base = simMode(fps, mfg, pipe, false, -1.0);
+            const auto leaky = simMode(fps, mfg, pipe, false, 45.0);
+            const auto dlock = simMode(fps, mfg, pipe, true, totalMs);
+            std::cout << "  " << int(fps) << "fps " << mfg << "xFG (" << totalMs << "ms delay): "
+                      << "raw err=" << base.first << " deg | "
+                      << "leaky(45ms) err=" << leaky.first << " deg (overshoot " << leaky.second << ") | "
+                      << "delayLock err=" << dlock.first << " deg (overshoot " << dlock.second << ")\n";
+            check(dlock.first < base.first * 0.15, "delay-locked cuts tracking error >85%");
+            check(leaky.first < base.first * 0.70, "leaky cuts tracking error >30%");
+        }
+    }
+
     std::cout << "\nrot_overlay selftest: " << passed << " passed, " << failed << " failed.\n";
     return failed == 0 ? 0 : 1;
 }
@@ -285,7 +369,7 @@ int main(int argc, char** argv)
     if (listWindows) {
         std::cout << "Capturable windows (" << windows.size() << "):\n";
         for (const auto& w : windows) {
-            std::wcout << L"  [" << w.width << L"x" << w.height << L"] " << w.title << L"\n";
+            std::cout << "  [" << w.width << "x" << w.height << "] " << wideToUtf8(w.title) << "\n";
         }
         return 0;
     }
@@ -313,7 +397,7 @@ int main(int argc, char** argv)
     }
 
     RECT wr{};
-    GetWindowRect(targetHwnd, &wr);
+    getVisibleWindowRect(targetHwnd, wr);
     const int initW = std::max<int>(64, wr.right - wr.left);
     const int initH = std::max<int>(64, wr.bottom - wr.top);
 
@@ -359,9 +443,9 @@ int main(int argc, char** argv)
     mouse.setInvertY(invertY);
     mouse.start();
 
-    std::wcout << L"Overlay active on: " << targetTitle << L" (" << initW << L"x" << initH << L")\n";
-    std::wcout << L"GPU: " << dx.adapterName() << L" | Mode: " << (delayLocked ? L"delay-locked" : L"leaky")
-               << L" | FOV: " << cfg.fovYDeg << L" | Ctrl+Shift+Q to quit\n";
+    std::cout << "Overlay active on: " << wideToUtf8(targetTitle) << " (" << initW << "x" << initH << ")\n";
+    std::cout << "GPU: " << wideToUtf8(dx.adapterName()) << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
+              << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";
 
     bool pF8 = false, pF9 = false, pF10 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
     const double tStart = MouseTracker::nowSeconds();
@@ -409,7 +493,7 @@ int main(int argc, char** argv)
 
         // Keep overlay aligned with target window.
         RECT tr{};
-        if (GetWindowRect(targetHwnd, &tr)) {
+        if (getVisibleWindowRect(targetHwnd, tr)) {
             const int tw = std::max<int>(64, tr.right - tr.left);
             const int th = std::max<int>(64, tr.bottom - tr.top);
             SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
