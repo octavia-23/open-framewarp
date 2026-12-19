@@ -1168,6 +1168,212 @@ int main(int argc, char** argv)
         uploadAll(depthA, true);
     }
 
+    // Test 13: Adversarial tests for 0x6000u depth threshold & signed scatter splat:
+    //   13.1 Thin moving red foreground pole vs pure green background (RevZ): NO foreground bleed into gap.
+    //   13.2 Same in Standard-Z (depthInverted = false).
+    //   13.3 Steep grazing-angle continuous tilted floor (RevZ): no pinholes/cracks in interior.
+    //   13.4 Half-res depth (640x360) with full-res 1280x720 output: clean warp & zero mask delta.
+    {
+        const auto savedHud = hudlessA;
+        // 13.1 (RevZ) & 13.2 (StdZ): red pole (z=2m) over green background (z=20m), lateral camera shift +0.18m.
+        for (int z = 0; z < 2; ++z) {
+            const bool revZ = (z == 0);
+            const float nearZ = kNear;
+            const float fgZ = revZ ? (nearZ / 2.0f) : (1.0f - nearZ / 2.0f);
+            const float bgZ = revZ ? (nearZ / 20.0f) : (1.0f - nearZ / 20.0f);
+            std::vector<uint16_t> poleHud(static_cast<size_t>(kWidth) * kHeight * 4);
+            std::vector<float> poleDep(static_cast<size_t>(kWidth) * kHeight, bgZ);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t i = static_cast<size_t>(y) * kWidth + x;
+                    const bool isPole = (x >= 620 && x < 640 && y >= 200 && y < 520);
+                    poleHud[i * 4 + 0] = floatToHalf(isPole ? 1.0f : 0.0f);
+                    poleHud[i * 4 + 1] = floatToHalf(isPole ? 0.0f : 1.0f);
+                    poleHud[i * 4 + 2] = floatToHalf(0.0f);
+                    poleHud[i * 4 + 3] = floatToHalf(1.0f);
+                    if (isPole) poleDep[i] = fgZ;
+                }
+            }
+            hudlessA = poleHud;
+            uploadAll(poleDep, true);
+            // Direct matrix shifting the foreground pole LEFT sharply while the background barely moves.
+            // Use exact perspective shift for x_ndc' = x_ndc - 0.16 * orderedDepth (wait: simpler via row-vec!).
+            // For real camera shift, buildWarpMatrices(camShift, camA) using a matching proj with RevZ or StdZ!
+            auto makeZProj = [&](bool rev) {
+                Mat4 p = makePerspective(kFovY, static_cast<float>(kWidth) / kHeight, kNear, kFar);
+                if (!rev) {
+                    // Standard-Z [0, 1] left-handed: z_ndc = (f / (f - n)) * (z - n) / z
+                    const double f = kFar, n = kNear;
+                    p.at(2, 2) = static_cast<float>(f / (f - n));
+                    p.at(3, 2) = static_cast<float>(-f * n / (f - n));
+                }
+                return p;
+            };
+            const Mat4 zp = makeZProj(revZ);
+            const CameraState cA{makeView(0.0f, 0.0f, {0.0f, 0.0f, 0.0f}), zp};
+            const CameraState cT{makeView(0.0f, 0.0f, {0.18f, 0.0f, 0.0f}), zp};
+            WarpDispatchConfig pcfg{kWidth, kHeight, kWidth, kHeight, 1, cA, cT, {}};
+            pcfg.options.depthInverted = revZ;
+            pcfg.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            runWarp(planFrameWarp(pcfg), 0, nullptr);
+
+            // Scan row y=360 right of the shifted pole (around x=590..660): count red-bled background pixels.
+            // Compute exact shifted background vs pole edge bounds:
+            int redBleed = 0;
+            int holePx = 0;
+            // Pure green background must never have red-tinted spill right where the pole vacated.
+            // Pole was [620, 640) at 2m; moving camera +X shifts pole LEFT (to ~[560, 580)), vacating [582, 642).
+            for (uint32_t x = 590; x < 642; ++x) {
+                const size_t p = (static_cast<size_t>(360) * kWidth + x) * 4;
+                const float r = halfToFloat(outPixels[p + 0]);
+                const float g = halfToFloat(outPixels[p + 1]);
+                if (r > 0.1f) ++redBleed;
+                if (g < 0.8f && r < 0.1f) ++holePx;
+            }
+            std::cout << "[Test 13." << (z + 1) << "] Thin pole bleed (" << (revZ ? "RevZ" : "StdZ")
+                      << "): redBleed=" << redBleed << " darkHoles=" << holePx << "\n";
+            CHECK(redBleed == 0);
+            CHECK(holePx == 0);
+        }
+
+        // 13.3 Grazing-angle continuous tilted floor (RevZ) with 2.5 deg pitch + small X shift:
+        // Paint vertical/horizontal UV gradient so any pinhole falling back to UnwarpedFallback is measurably wrong.
+        {
+            std::vector<uint16_t> flHud(static_cast<size_t>(kWidth) * kHeight * 4);
+            std::vector<float> flDep(static_cast<size_t>(kWidth) * kHeight);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                const float t = static_cast<float>(y) / static_cast<float>(kHeight - 1);
+                const float zView = 1.0f / ((1.0f / 20.0f) * (1.0f - t) + (1.0f / 0.8f) * t);
+                const float revZ = kNear / zView;
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t i = static_cast<size_t>(y) * kWidth + x;
+                    // Distinct per-row color ramp + red marker band at y=400..440 (warped downward/sideways).
+                    const float g = static_cast<float>(y) / static_cast<float>(kHeight - 1);
+                    const float b = static_cast<float>(x) / static_cast<float>(kWidth - 1);
+                    const float r = ((x / 8u) ^ (y / 8u)) & 1u ? 0.8f : 0.2f;
+                    flHud[i * 4 + 0] = floatToHalf(r);
+                    flHud[i * 4 + 1] = floatToHalf(g);
+                    flHud[i * 4 + 2] = floatToHalf(b);
+                    flHud[i * 4 + 3] = floatToHalf(1.0f);
+                    flDep[i] = revZ;
+                }
+            }
+            hudlessA = flHud;
+            uploadAll(flDep, true);
+            const CameraState cT{makeView(0.0f, -2.5f, {0.06f, 0.0f, 0.0f}), proj};
+            WarpDispatchConfig fcfg{kWidth, kHeight, kWidth, kHeight, 1, camA, cT, {}};
+            fcfg.options.holeFillMode = HoleFillMode::UnwarpedFallback;
+            runWarp(planFrameWarp(fcfg), 0, nullptr);
+            // Measure how many interior pixels are exact unwarped fallbacks (would spike if depth check cracked floor).
+            int exactUnwarped = 0;
+            for (uint32_t y = 250; y < 580; ++y) {
+                for (uint32_t x = 250; x < 1030; ++x) {
+                    const size_t p = (static_cast<size_t>(y) * kWidth + x) * 4;
+                    const float dr = std::fabs(halfToFloat(outPixels[p + 0]) - halfToFloat(flHud[p + 0]));
+                    const float dg = std::fabs(halfToFloat(outPixels[p + 1]) - halfToFloat(flHud[p + 1]));
+                    const float db = std::fabs(halfToFloat(outPixels[p + 2]) - halfToFloat(flHud[p + 2]));
+                    // A real warp shifts the floor by > 10 px, so checkerboard+ramp matches unwarped only by chance or hole.
+                    if (dr < 0.002f && dg < 0.002f && db < 0.002f) ++exactUnwarped;
+                }
+            }
+            // Compare with UnwarpedFallback vs NeighborInpaint: a crack shows up as a huge MAE delta between them.
+            const auto outUnw = outPixels;
+            fcfg.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            runWarp(planFrameWarp(fcfg), 0, nullptr);
+            const double crackDelta = computeMae(outUnw, outPixels, 250, 1030, 250, 580);
+            std::cout << "[Test 13.3] Grazing tilted floor (RevZ) exactUnwarped=" << exactUnwarped
+                      << " unwVsInpMAE=" << crackDelta << "\n";
+            CHECK(crackDelta < 0.25);
+        }
+
+        // 13.4 Half-res depth (640x360) with full-res 1280x720 output.
+        {
+            hudlessA = savedHud;
+            uploadAll(depthA, true);
+            std::vector<float> halfDep(static_cast<size_t>(kWidth / 2) * (kHeight / 2));
+            for (uint32_t y = 0; y < kHeight / 2; ++y) {
+                for (uint32_t x = 0; x < kWidth / 2; ++x) {
+                    halfDep[static_cast<size_t>(y) * (kWidth / 2) + x] = depthA[static_cast<size_t>(y * 2) * kWidth + (x * 2)];
+                }
+            }
+            ComPtr<ID3D12Resource> texDepthHalf;
+            D3D12_RESOURCE_DESC hd{};
+            hd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            hd.Width = kWidth / 2;
+            hd.Height = kHeight / 2;
+            hd.DepthOrArraySize = 1;
+            hd.MipLevels = 1;
+            hd.Format = DXGI_FORMAT_R32_FLOAT;
+            hd.SampleDesc = {1, 0};
+            D3D12_HEAP_PROPERTIES dh{D3D12_HEAP_TYPE_DEFAULT};
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &hd,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texDepthHalf))));
+            const UINT halfPitch = ((kWidth / 2) * 4u + 255u) & ~255u;
+            const UINT64 halfBytes = static_cast<UINT64>(halfPitch) * (kHeight / 2);
+            ComPtr<ID3D12Resource> upHalf;
+            D3D12_HEAP_PROPERTIES uh{D3D12_HEAP_TYPE_UPLOAD};
+            D3D12_RESOURCE_DESC ub{};
+            ub.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            ub.Width = halfBytes;
+            ub.Height = 1;
+            ub.DepthOrArraySize = 1;
+            ub.MipLevels = 1;
+            ub.SampleDesc = {1, 0};
+            ub.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            CHECK(SUCCEEDED(device->CreateCommittedResource(&uh, D3D12_HEAP_FLAG_NONE, &ub,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upHalf))));
+            uint8_t* mp = nullptr;
+            D3D12_RANGE none{0, 0};
+            CHECK(SUCCEEDED(upHalf->Map(0, &none, reinterpret_cast<void**>(&mp))));
+            for (uint32_t y = 0; y < kHeight / 2; ++y) {
+                std::memcpy(mp + static_cast<size_t>(y) * halfPitch,
+                            halfDep.data() + static_cast<size_t>(y) * (kWidth / 2), (kWidth / 2) * sizeof(float));
+            }
+            upHalf->Unmap(0, nullptr);
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{upHalf.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            srcLoc.PlacedFootprint.Footprint = {DXGI_FORMAT_R32_FLOAT, kWidth / 2, kHeight / 2, 1, halfPitch};
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{texDepthHalf.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            cmd->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+            auto toSrv = transition(texDepthHalf.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            cmd->ResourceBarrier(1, &toSrv);
+            WarpDispatchConfig hrcfg{kWidth, kHeight, kWidth / 2, kHeight / 2, 42, camA, camB, {}};
+            hrcfg.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            hrcfg.options.hasNoWarpMask = true;
+            Dx12WarpResources hres{texHudless.Get(), texDepthHalf.Get(), texOut.Get(), texBb.Get(), texUi.Get(), texMask.Get(), nullptr};
+            WarpFrameToken hTok{};
+            CHECK(warp.record(cmd.Get(), planFrameWarp(hrcfg), hres, nullptr, &hTok));
+            auto toCopy = transition(texOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->ResourceBarrier(1, &toCopy);
+            D3D12_TEXTURE_COPY_LOCATION os{texOut.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            D3D12_TEXTURE_COPY_LOCATION od{readOut.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            od.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, kWidth, kHeight, 1, rgbaPitch};
+            cmd->CopyTextureRegion(&od, 0, 0, 0, &os, nullptr);
+            auto toUav = transition(texOut.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            cmd->ResourceBarrier(1, &toUav);
+            CHECK(SUCCEEDED(cmd->Close()));
+            ID3D12CommandList* lists[] = {cmd.Get()};
+            queue->ExecuteCommandLists(1, lists);
+            waitGpu();
+            warp.retireFrame(hTok);
+            void* rp = nullptr;
+            D3D12_RANGE rd{0, static_cast<SIZE_T>(rgbaBytes)};
+            CHECK(SUCCEEDED(readOut->Map(0, &rd, &rp)));
+            std::memcpy(outPixels.data(), rp, rgbaBytes);
+            readOut->Unmap(0, &none);
+            const double hrInt = computeMae(outPixels, hudlessB, 100, 900, 80, 500);
+            const double hrMask = computeMae(outPixels, hudlessA, 970, 1190, 510, 690);
+            std::cout << "[Test 13.4] Half-res depth (640x360 -> 1280x720): interior MAE=" << hrInt
+                      << " maskDelta=" << hrMask << "\n";
+            CHECK(hrInt < 3.5);
+            CHECK(hrMask == 0.0);
+        }
+
+        hudlessA = savedHud;
+        uploadAll(depthA, true);
+    }
+
     warp.shutdown();
     CloseHandle(fenceEvt);
     std::cout << "\nDX12 warp selftest: " << g_passed << " passed, " << g_failed << " failed." << std::endl;
