@@ -468,7 +468,11 @@ uint32_t Dx12FrameWarp::inFlightCount() const
 bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan, const Dx12WarpResources& res,
                            const Dx12WarpQueryInfo* profile, WarpFrameToken* outToken)
 {
-    if (outToken) *outToken = {};
+    if (!outToken) {
+        lastError_ = "outToken is required; call retireFrame() or discardFrame() on the returned token";
+        return false;
+    }
+    *outToken = {};
     if (!ready_ || !cmd || !plan.valid || !res.hudless || !res.depth || !res.output) {
         lastError_ = "Invalid record() state or null resources";
         return false;

@@ -1,6 +1,7 @@
 #include "open_reflex/vulkan_backend.hpp"
 
 #include <cstring>
+#include <type_traits>
 
 namespace open_reflex {
 
@@ -527,7 +528,11 @@ uint32_t VulkanFrameWarp::inFlightCount() const
 bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const VulkanWarpViews& views,
                              WarpFrameToken* outToken)
 {
-    if (outToken) *outToken = {};
+    if (!outToken) {
+        lastError_ = "outToken is required; call retireFrame() or discardFrame() on the returned token";
+        return false;
+    }
+    *outToken = {};
     if (!ready_ || !cmd || !plan.valid || !views.hudless || !views.depth || !views.output) {
         lastError_ = "Invalid record() state or null views";
         return false;

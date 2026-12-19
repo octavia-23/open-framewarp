@@ -980,8 +980,9 @@ int main(int argc, char** argv)
         for (auto& ft : fillToks) warp.discardFrame(ft);
         CHECK(warp.inFlightCount() == 0);
 
-        // Bugbot Medium: outW == 0 or outH == 0 must be rejected cleanly by record().
+        // Bugbot Medium: outW == 0 or outH == 0 and null outToken must be rejected cleanly by record().
         {
+            CHECK(!warp.record(cmd.Get(), planFrameWarp(pcfg), rres, nullptr, nullptr));
             WarpPlan zeroW = planFrameWarp(pcfg);
             zeroW.constants.outputSize[0] = 0;
             WarpFrameToken zTok{};

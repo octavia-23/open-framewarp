@@ -97,13 +97,6 @@ bool isCurrentGen(uint word)
     return (word >> 26u) == scatterGen;
 }
 
-float hash12(uint2 p, uint seed)
-{
-    uint h = p.x * 374761393u + p.y * 668265263u + seed * 2246822519u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    return float(h ^ (h >> 16u)) * (1.0 / 4294967296.0);
-}
-
 bool isNoWarp(int2 px)
 {
     if ((flags & FLAG_HAS_NOWARP_MASK) == 0u) {

@@ -97,13 +97,6 @@ bool isCurrentGen(uint word)
     return (word >> 26u) == cb.scatterGen;
 }
 
-float hash12(uvec2 p, uint seed)
-{
-    uint h = p.x * 374761393u + p.y * 668265263u + seed * 2246822519u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    return float(h ^ (h >> 16u)) * (1.0 / 4294967296.0);
-}
-
 bool isNoWarp(ivec2 px)
 {
     if ((cb.flags & FLAG_HAS_NOWARP_MASK) == 0u) {
@@ -115,7 +108,6 @@ bool isNoWarp(ivec2 px)
 
 vec3 compositeOutput(ivec2 dstPx, vec2 srcUv, bool warped)
 {
-    vec2 dstUv = (vec2(dstPx) + 0.5) * cb.invOutputSize;
     vec3 hudlessSrc = warped
         ? textureLod(sampler2D(t_Hudless, s_PointClamp), srcUv, 0.0).rgb
         : texelFetch(t_Hudless, dstPx, 0).rgb;

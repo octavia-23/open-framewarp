@@ -67,9 +67,9 @@ public:
     void shutdown();
 
     // Records one warp evaluation into `cmd` using a free slot in the frame ring.
-    // Returns false (never overwriting live GPU descriptors/UBO) if all kFrameRingSize slots are in use.
+    // Returns false (never overwriting live GPU descriptors/UBO) if `outToken` is null or all slots are in use.
     bool record(VkCommandBuffer cmd, const WarpPlan& plan, const VulkanWarpViews& views,
-                WarpFrameToken* outToken = nullptr);
+                WarpFrameToken* outToken);
 
     // Late-latch update: overwrites ONLY the first 128 bytes ([targetToRendered, renderedToTarget])
     // of the specific slot referenced by `token`. Rejects invalid or retired tokens.

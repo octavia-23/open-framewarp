@@ -71,10 +71,13 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
     const int baseIdx = dstPx.y * outW + dstPx.x;
     const int cardSteps[3] = int[3](1, 5, 15);
 
-    vec3 sumColor = vec3(0.0);
-    float sumWeight = 0.0;
+    uint hitD[4];
+    uint hitIdx[4];
+    float hitW[4];
+    uint nHits = 0u;
+    uint minD = 0xFFFFFFFFu;
 
-    // 4 cardinal bounds-free rays (L, R contiguous same-row cache lines first; max 12 reads vs 36).
+    // 4 cardinal bounds-free rays (L, R contiguous same-row cache lines first; max 12 reads).
     for (int s = 0; s < 3; ++s) {
         int step = cardSteps[s];
         if (step > maxL) break;
@@ -82,10 +85,12 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
         uint key = b_Scatter32.data[qIdx];
         if (isCurrentGen(key)) {
             if ((key & 1u) == 0u) {
-                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
-                float w = 1.0 / float(step);
-                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                sumWeight += w;
+                uint d25 = (key >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitIdx[nHits] = planeOffset + qIdx;
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -97,10 +102,12 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
         uint key = b_Scatter32.data[qIdx];
         if (isCurrentGen(key)) {
             if ((key & 1u) == 0u) {
-                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
-                float w = 1.0 / float(step);
-                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                sumWeight += w;
+                uint d25 = (key >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitIdx[nHits] = planeOffset + qIdx;
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -112,10 +119,12 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
         uint key = b_Scatter32.data[qIdx];
         if (isCurrentGen(key)) {
             if ((key & 1u) == 0u) {
-                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
-                float w = 1.0 / float(step);
-                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                sumWeight += w;
+                uint d25 = (key >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitIdx[nHits] = planeOffset + qIdx;
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -127,16 +136,30 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
         uint key = b_Scatter32.data[qIdx];
         if (isCurrentGen(key)) {
             if ((key & 1u) == 0u) {
-                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
-                float w = 1.0 / float(step);
-                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                sumWeight += w;
+                uint d25 = (key >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitIdx[nHits] = planeOffset + qIdx;
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
     }
 
-    if (sumWeight > 1e-5) {
+    if (nHits > 0u) {
+        // Background-biased blend: reject foreground hits across depth discontinuities
+        // (lower depth25 = farther background; ~0x6000u is ~9% ratio in IEEE-754 float bits).
+        uint maxBgD = minD + 0x6000u;
+        vec3 sumColor = vec3(0.0);
+        float sumWeight = 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+            if (i < nHits && hitD[i] <= maxBgD) {
+                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[hitIdx[i]]);
+                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * hitW[i];
+                sumWeight += hitW[i];
+            }
+        }
         vec3 base = sumColor / sumWeight;
         vec4 ui = ((cb.flags & FLAG_HAS_UI) != 0u) ? texelFetch(t_UI, dstPx, 0) : vec4(0.0);
         if (cb.compositeMode == 1u) {

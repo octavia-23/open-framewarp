@@ -28,7 +28,7 @@ Works across **NVIDIA, AMD, Intel, Qualcomm Adreno, and Arm Mali** via matching 
   - `ScatterResolve` (barrier-free adaptive 1/2/4-texel splat) for larger rotations, translations, or async late-latched matrix buffers:
     - **64-bit fast path** (DX12 SM 6.6 / Vulkan 1.2): single `atomicMax` on `uint64_t` `(depthKey << 32) | packedCoord` (`0.074–0.138 ms` at 720p on RTX 4050).
     - **32-bit universal fallback** (DX12 SM 6.0 / Vulkan 1.1): same VRAM budget split into `[0..N)` depth keys and `[N..2N)` generation-stamped packed coords, 2-pass `atomicMax` (`scatter32_depth` -> `scatter32_coord` -> `resolve32`) — bit-for-bit identical output to the 64-bit path, including depth-tie resolution (`0.099–0.172 ms` at 720p on RTX 4050; runs natively on Intel UHD Graphics).
-- **Three hole-fill modes**: `UnwarpedFallback`, `EdgeDither` (16-dir LUT, zero trig), and `NeighborInpaint` (bounds-free unrolled 4-cardinal `{1, 5, 15}` radial pull with direct integer texel loads, max 12 reads vs 128 — beats `nvngx_latewarp.dll` in both speed and MAE across 720p/1080p/4K).
+- **Three hole-fill modes**: `UnwarpedFallback`, `EdgeDither` (16-dir LUT, zero trig), and `NeighborInpaint` (bounds-free unrolled 4-cardinal `{1, 5, 15}` background-biased depth-aware pull with direct integer texel loads, max 12 reads vs 128 — prevents foreground bleed into disoccluded holes and beats `nvngx_latewarp.dll` in both speed and MAE at 720p/1080p/4K).
 - **Two UI composite modes**: `Plain` (straight or premultiplied alpha) and `BackbufferDelta`.
 
 ## Build & Test

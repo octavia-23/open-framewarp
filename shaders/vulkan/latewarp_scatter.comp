@@ -60,30 +60,44 @@ void main()
 
     vec2 dstF = dstUv * vec2(cb.outputSize);
     ivec2 dstPx = ivec2(dstF);
-    uint64_t payload = packPayload(rawDepth, false, srcOutPx);
+    uint curKey = packDepthKey(rawDepth, false);
+    uint curD = (curKey >> 1u) & 0x1FFFFFFu;
+    uint64_t payload = (uint64_t(curKey) << 32u) | uint64_t(packScatterCoord(srcOutPx));
     writeSplat(dstPx, payload);
 
-    bool stretchX = false;
-    bool stretchY = false;
+    int sx = 0;
+    int sy = 0;
     if (depthPx.x + 1 < int(cb.depthSize.x)) {
         float dR = texelFetch(t_Depth, depthPx + ivec2(1, 0), 0).r;
-        vec2 uvR = (vec2(depthPx + ivec2(1, 0)) + 0.5) * invDepthSize;
-        vec4 clipR = mulRowVec(vec4(uvToNdc(uvR), dR, 1.0), cb.renderedToTargetRow);
-        if (clipInViewVolume(clipR) && abs(ndcToUv(clipR.xy / clipR.w).x * float(cb.outputSize.x) - dstF.x) > 1.05) {
-            stretchX = true;
-            writeSplat(dstPx + ivec2(1, 0), payload);
+        uint rD = (packDepthKey(dR, false) >> 1u) & 0x1FFFFFFu;
+        if (abs(int(rD) - int(curD)) <= 0x6000) {
+            vec2 uvR = (vec2(depthPx + ivec2(1, 0)) + 0.5) * invDepthSize;
+            vec4 clipR = mulRowVec(vec4(uvToNdc(uvR), dR, 1.0), cb.renderedToTargetRow);
+            if (clipInViewVolume(clipR)) {
+                float dx = ndcToUv(clipR.xy / clipR.w).x * float(cb.outputSize.x) - dstF.x;
+                if (abs(dx) > 1.05) {
+                    sx = (dx > 0.0) ? 1 : -1;
+                    writeSplat(dstPx + ivec2(sx, 0), payload);
+                }
+            }
         }
     }
     if (depthPx.y + 1 < int(cb.depthSize.y)) {
         float dD = texelFetch(t_Depth, depthPx + ivec2(0, 1), 0).r;
-        vec2 uvD = (vec2(depthPx + ivec2(0, 1)) + 0.5) * invDepthSize;
-        vec4 clipD = mulRowVec(vec4(uvToNdc(uvD), dD, 1.0), cb.renderedToTargetRow);
-        if (clipInViewVolume(clipD) && abs(ndcToUv(clipD.xy / clipD.w).y * float(cb.outputSize.y) - dstF.y) > 1.05) {
-            stretchY = true;
-            writeSplat(dstPx + ivec2(0, 1), payload);
+        uint dD25 = (packDepthKey(dD, false) >> 1u) & 0x1FFFFFFu;
+        if (abs(int(dD25) - int(curD)) <= 0x6000) {
+            vec2 uvD = (vec2(depthPx + ivec2(0, 1)) + 0.5) * invDepthSize;
+            vec4 clipD = mulRowVec(vec4(uvToNdc(uvD), dD, 1.0), cb.renderedToTargetRow);
+            if (clipInViewVolume(clipD)) {
+                float dy = ndcToUv(clipD.xy / clipD.w).y * float(cb.outputSize.y) - dstF.y;
+                if (abs(dy) > 1.05) {
+                    sy = (dy > 0.0) ? 1 : -1;
+                    writeSplat(dstPx + ivec2(0, sy), payload);
+                }
+            }
         }
     }
-    if (stretchX && stretchY) {
-        writeSplat(dstPx + ivec2(1, 1), payload);
+    if (sx != 0 && sy != 0) {
+        writeSplat(dstPx + ivec2(sx, sy), payload);
     }
 }

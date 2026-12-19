@@ -65,22 +65,27 @@ float3 inpaintHole(int2 dstPx)
     const int maxD = (outH - 1) - dstPx.y;
     const int baseIdx = dstPx.y * outW + dstPx.x;
 
-    float3 sumColor = float3(0.0, 0.0, 0.0);
-    float sumWeight = 0.0;
+    uint hitD[4];
+    uint2 hitSrc[4];
+    float hitW[4];
+    uint nHits = 0u;
+    uint minD = 0xFFFFFFFFu;
     static const int cardSteps[3] = { 1, 5, 15 };
 
-    // 4 cardinal bounds-free unrolled rays (L, R contiguous same-row cache lines first; max 12 reads vs 36).
+    // 4 cardinal bounds-free unrolled rays (L, R contiguous same-row cache lines first; max 12 reads).
     [unroll] for (int s = 0; s < 3; ++s) {
         int step = cardSteps[s];
         if (step > maxL) break;
         uint64_t p = b_Scatter[uint(baseIdx - step)];
-        if (isCurrentGen(uint(p >> 32u))) {
-            bool nw = false;
-            uint2 srcPx = unpackSrcPx(p, nw);
-            if (!nw) {
-                float w = 1.0 / float(step);
-                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                sumWeight += w;
+        uint high = uint(p >> 32u);
+        if (isCurrentGen(high)) {
+            if ((high & 1u) == 0u) {
+                uint d25 = (high >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitSrc[nHits] = unpackScatterCoord(uint(p & 0xFFFFFFFFull));
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -89,13 +94,15 @@ float3 inpaintHole(int2 dstPx)
         int step = cardSteps[s];
         if (step > maxR) break;
         uint64_t p = b_Scatter[uint(baseIdx + step)];
-        if (isCurrentGen(uint(p >> 32u))) {
-            bool nw = false;
-            uint2 srcPx = unpackSrcPx(p, nw);
-            if (!nw) {
-                float w = 1.0 / float(step);
-                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                sumWeight += w;
+        uint high = uint(p >> 32u);
+        if (isCurrentGen(high)) {
+            if ((high & 1u) == 0u) {
+                uint d25 = (high >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitSrc[nHits] = unpackScatterCoord(uint(p & 0xFFFFFFFFull));
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -104,13 +111,15 @@ float3 inpaintHole(int2 dstPx)
         int step = cardSteps[s];
         if (step > maxU) break;
         uint64_t p = b_Scatter[uint(baseIdx - step * outW)];
-        if (isCurrentGen(uint(p >> 32u))) {
-            bool nw = false;
-            uint2 srcPx = unpackSrcPx(p, nw);
-            if (!nw) {
-                float w = 1.0 / float(step);
-                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                sumWeight += w;
+        uint high = uint(p >> 32u);
+        if (isCurrentGen(high)) {
+            if ((high & 1u) == 0u) {
+                uint d25 = (high >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitSrc[nHits] = unpackScatterCoord(uint(p & 0xFFFFFFFFull));
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
@@ -119,19 +128,32 @@ float3 inpaintHole(int2 dstPx)
         int step = cardSteps[s];
         if (step > maxD) break;
         uint64_t p = b_Scatter[uint(baseIdx + step * outW)];
-        if (isCurrentGen(uint(p >> 32u))) {
-            bool nw = false;
-            uint2 srcPx = unpackSrcPx(p, nw);
-            if (!nw) {
-                float w = 1.0 / float(step);
-                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                sumWeight += w;
+        uint high = uint(p >> 32u);
+        if (isCurrentGen(high)) {
+            if ((high & 1u) == 0u) {
+                uint d25 = (high >> 1u) & 0x1FFFFFFu;
+                hitD[nHits] = d25;
+                hitSrc[nHits] = unpackScatterCoord(uint(p & 0xFFFFFFFFull));
+                hitW[nHits] = 1.0 / float(step);
+                minD = min(minD, d25);
+                nHits++;
             }
             break;
         }
     }
 
-    if (sumWeight > 1e-5) {
+    if (nHits > 0u) {
+        // Background-biased blend: reject foreground hits across depth discontinuities
+        // (lower depth25 = farther background; ~0x6000u is ~9% ratio in IEEE-754 float bits).
+        uint maxBgD = minD + 0x6000u;
+        float3 sumColor = float3(0.0, 0.0, 0.0);
+        float sumWeight = 0.0;
+        [unroll] for (uint i = 0u; i < 4u; ++i) {
+            if (i < nHits && hitD[i] <= maxBgD) {
+                sumColor += t_Hudless.Load(int3(hitSrc[i], 0)).rgb * hitW[i];
+                sumWeight += hitW[i];
+            }
+        }
         float3 base = sumColor / sumWeight;
         float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(dstPx, 0)) : float4(0.0, 0.0, 0.0, 0.0);
         if (compositeMode == 1u) {

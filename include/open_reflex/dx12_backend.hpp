@@ -71,10 +71,11 @@ public:
 
     // Records one warp evaluation into `cmd` using a free slot in the frame ring.
     // Returns false (never overwriting live GPU state) if all kFrameRingSize slots are still in use.
-    // When `outToken` is non-null, receives the explicit ownership token for late-latching,
+    // When recording succeeds, `outToken` receives the required ownership token for late-latching,
     // discardFrame() (if never submitted), or retireFrame() (once the GPU has completed `cmd`).
+    // Returns false (without consuming a slot) if `outToken` is null or all slots are in use.
     bool record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan, const Dx12WarpResources& res,
-                const Dx12WarpQueryInfo* profile = nullptr, WarpFrameToken* outToken = nullptr);
+                const Dx12WarpQueryInfo* profile, WarpFrameToken* outToken);
 
     // CPU-side late-latch: overwrites the first 128 bytes of the specific slot referenced by `token`.
     // Rejects invalid or already-retired tokens.

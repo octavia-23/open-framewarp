@@ -49,29 +49,42 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 dstF = dstUv * float2(outputSize);
     int2 dstPx = int2(dstF);
     uint depthKey = packDepthKey(rawDepth, false);
+    uint curD = (depthKey >> 1u) & 0x1FFFFFFu;
     writeCoordIfWinner(dstPx, depthKey, packedCoord, planeOffset);
 
-    bool stretchX = false;
-    bool stretchY = false;
+    int sx = 0;
+    int sy = 0;
     if (depthPx.x + 1 < int(depthSize.x)) {
         float dR = t_Depth.Load(int3(depthPx + int2(1, 0), 0));
-        float2 uvR = (float2(depthPx + int2(1, 0)) + 0.5) * invDepthSize;
-        float4 clipR = mulRowVec(float4(uvToNdc(uvR), dR, 1.0), renderedToTargetRow);
-        if (clipInViewVolume(clipR) && abs(ndcToUv(clipR.xy / clipR.w).x * float(outputSize.x) - dstF.x) > 1.05) {
-            stretchX = true;
-            writeCoordIfWinner(dstPx + int2(1, 0), depthKey, packedCoord, planeOffset);
+        uint rD = (packDepthKey(dR, false) >> 1u) & 0x1FFFFFFu;
+        if (abs(int(rD) - int(curD)) <= 0x6000) {
+            float2 uvR = (float2(depthPx + int2(1, 0)) + 0.5) * invDepthSize;
+            float4 clipR = mulRowVec(float4(uvToNdc(uvR), dR, 1.0), renderedToTargetRow);
+            if (clipInViewVolume(clipR)) {
+                float dx = ndcToUv(clipR.xy / clipR.w).x * float(outputSize.x) - dstF.x;
+                if (abs(dx) > 1.05) {
+                    sx = (dx > 0.0) ? 1 : -1;
+                    writeCoordIfWinner(dstPx + int2(sx, 0), depthKey, packedCoord, planeOffset);
+                }
+            }
         }
     }
     if (depthPx.y + 1 < int(depthSize.y)) {
         float dD = t_Depth.Load(int3(depthPx + int2(0, 1), 0));
-        float2 uvD = (float2(depthPx + int2(0, 1)) + 0.5) * invDepthSize;
-        float4 clipD = mulRowVec(float4(uvToNdc(uvD), dD, 1.0), renderedToTargetRow);
-        if (clipInViewVolume(clipD) && abs(ndcToUv(clipD.xy / clipD.w).y * float(outputSize.y) - dstF.y) > 1.05) {
-            stretchY = true;
-            writeCoordIfWinner(dstPx + int2(0, 1), depthKey, packedCoord, planeOffset);
+        uint dD25 = (packDepthKey(dD, false) >> 1u) & 0x1FFFFFFu;
+        if (abs(int(dD25) - int(curD)) <= 0x6000) {
+            float2 uvD = (float2(depthPx + int2(0, 1)) + 0.5) * invDepthSize;
+            float4 clipD = mulRowVec(float4(uvToNdc(uvD), dD, 1.0), renderedToTargetRow);
+            if (clipInViewVolume(clipD)) {
+                float dy = ndcToUv(clipD.xy / clipD.w).y * float(outputSize.y) - dstF.y;
+                if (abs(dy) > 1.05) {
+                    sy = (dy > 0.0) ? 1 : -1;
+                    writeCoordIfWinner(dstPx + int2(0, sy), depthKey, packedCoord, planeOffset);
+                }
+            }
         }
     }
-    if (stretchX && stretchY) {
-        writeCoordIfWinner(dstPx + int2(1, 1), depthKey, packedCoord, planeOffset);
+    if (sx != 0 && sy != 0) {
+        writeCoordIfWinner(dstPx + int2(sx, sy), depthKey, packedCoord, planeOffset);
     }
 }
