@@ -62,49 +62,77 @@ vec3 compositePx(ivec2 dstPx, ivec2 srcPx, bool warped)
 
 vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
 {
-    const ivec2 cardDirs[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    const int cardSteps[5] = int[5](1, 2, 4, 8, 16);
-    const ivec2 diagDirs[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
-    const int diagSteps[4] = int[4](1, 3, 7, 14);
+    const int outW = int(cb.outputSize.x);
+    const int outH = int(cb.outputSize.y);
+    const int maxL = dstPx.x;
+    const int maxR = (outW - 1) - dstPx.x;
+    const int maxU = dstPx.y;
+    const int maxD = (outH - 1) - dstPx.y;
+    const int baseIdx = dstPx.y * outW + dstPx.x;
+    const int cardSteps[3] = int[3](1, 5, 15);
 
     vec3 sumColor = vec3(0.0);
     float sumWeight = 0.0;
-    uint cardHits = 0u;
 
-    for (int d = 0; d < 4; ++d) {
-        for (int s = 0; s < 5; ++s) {
-            int step = cardSteps[s];
-            ivec2 q = dstPx + cardDirs[d] * step;
-            uint key = loadDepthKey(q);
-            if (key != 0u) {
-                if ((key & 1u) == 0u) {
-                    uvec2 srcPx = loadSrcPx(q, planeOffset);
-                    float w = 1.0 / float(step);
-                    sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                    sumWeight += w;
-                    cardHits++;
-                }
-                break;
+    // 4 cardinal bounds-free rays (L, R contiguous same-row cache lines first; max 12 reads vs 36).
+    for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxL) break;
+        uint qIdx = uint(baseIdx - step);
+        uint key = b_Scatter32.data[qIdx];
+        if (isCurrentGen(key)) {
+            if ((key & 1u) == 0u) {
+                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
+                float w = 1.0 / float(step);
+                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                sumWeight += w;
             }
+            break;
         }
     }
-
-    if (cardHits == 1u) {
-        for (int d = 0; d < 4; ++d) {
-            for (int s = 0; s < 4; ++s) {
-                int step = diagSteps[s];
-                ivec2 q = dstPx + diagDirs[d] * step;
-                uint key = loadDepthKey(q);
-                if (key != 0u) {
-                    if ((key & 1u) == 0u) {
-                        uvec2 srcPx = loadSrcPx(q, planeOffset);
-                        float w = 0.70710678 / float(step);
-                        sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
-                        sumWeight += w;
-                    }
-                    break;
-                }
+    for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxR) break;
+        uint qIdx = uint(baseIdx + step);
+        uint key = b_Scatter32.data[qIdx];
+        if (isCurrentGen(key)) {
+            if ((key & 1u) == 0u) {
+                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
+                float w = 1.0 / float(step);
+                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                sumWeight += w;
             }
+            break;
+        }
+    }
+    for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxU) break;
+        uint qIdx = uint(baseIdx - step * outW);
+        uint key = b_Scatter32.data[qIdx];
+        if (isCurrentGen(key)) {
+            if ((key & 1u) == 0u) {
+                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
+                float w = 1.0 / float(step);
+                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                sumWeight += w;
+            }
+            break;
+        }
+    }
+    for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxD) break;
+        uint qIdx = uint(baseIdx + step * outW);
+        uint key = b_Scatter32.data[qIdx];
+        if (isCurrentGen(key)) {
+            if ((key & 1u) == 0u) {
+                uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[planeOffset + qIdx]);
+                float w = 1.0 / float(step);
+                sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * w;
+                sumWeight += w;
+            }
+            break;
         }
     }
 

@@ -57,49 +57,77 @@ float3 compositePx(int2 dstPx, uint2 srcPx, bool warped)
 
 float3 inpaintHole(int2 dstPx)
 {
-    static const int2 cardDirs[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-    static const int2 diagDirs[4] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
+    const int outW = int(outputSize.x);
+    const int outH = int(outputSize.y);
+    const int maxL = dstPx.x;
+    const int maxR = (outW - 1) - dstPx.x;
+    const int maxU = dstPx.y;
+    const int maxD = (outH - 1) - dstPx.y;
+    const int baseIdx = dstPx.y * outW + dstPx.x;
 
     float3 sumColor = float3(0.0, 0.0, 0.0);
     float sumWeight = 0.0;
-    uint cardHits = 0u;
+    static const int cardSteps[3] = { 1, 5, 15 };
 
-    for (int d = 0; d < 4; ++d) {
-        static const int cardSteps[5] = { 1, 2, 4, 8, 16 };
-        for (int s = 0; s < 5; ++s) {
-            int step = cardSteps[s];
-            uint64_t p = loadScatter(dstPx + cardDirs[d] * step);
-            if (p != 0) {
-                bool nw = false;
-                uint2 srcPx = unpackSrcPx(p, nw);
-                if (!nw) {
-                    float w = 1.0 / float(step);
-                    sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                    sumWeight += w;
-                    cardHits++;
-                }
-                break;
+    // 4 cardinal bounds-free unrolled rays (L, R contiguous same-row cache lines first; max 12 reads vs 36).
+    [unroll] for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxL) break;
+        uint64_t p = b_Scatter[uint(baseIdx - step)];
+        if (isCurrentGen(uint(p >> 32u))) {
+            bool nw = false;
+            uint2 srcPx = unpackSrcPx(p, nw);
+            if (!nw) {
+                float w = 1.0 / float(step);
+                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
+                sumWeight += w;
             }
+            break;
         }
     }
-
-    if (cardHits == 1u) {
-        static const int diagSteps[4] = { 1, 3, 7, 14 };
-        for (int d = 0; d < 4; ++d) {
-            for (int s = 0; s < 4; ++s) {
-                int step = diagSteps[s];
-                uint64_t p = loadScatter(dstPx + diagDirs[d] * step);
-                if (p != 0) {
-                    bool nw = false;
-                    uint2 srcPx = unpackSrcPx(p, nw);
-                    if (!nw) {
-                        float w = 0.70710678 / float(step);
-                        sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
-                        sumWeight += w;
-                    }
-                    break;
-                }
+    [unroll] for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxR) break;
+        uint64_t p = b_Scatter[uint(baseIdx + step)];
+        if (isCurrentGen(uint(p >> 32u))) {
+            bool nw = false;
+            uint2 srcPx = unpackSrcPx(p, nw);
+            if (!nw) {
+                float w = 1.0 / float(step);
+                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
+                sumWeight += w;
             }
+            break;
+        }
+    }
+    [unroll] for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxU) break;
+        uint64_t p = b_Scatter[uint(baseIdx - step * outW)];
+        if (isCurrentGen(uint(p >> 32u))) {
+            bool nw = false;
+            uint2 srcPx = unpackSrcPx(p, nw);
+            if (!nw) {
+                float w = 1.0 / float(step);
+                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
+                sumWeight += w;
+            }
+            break;
+        }
+    }
+    [unroll] for (int s = 0; s < 3; ++s) {
+        int step = cardSteps[s];
+        if (step > maxD) break;
+        uint64_t p = b_Scatter[uint(baseIdx + step * outW)];
+        if (isCurrentGen(uint(p >> 32u))) {
+            bool nw = false;
+            uint2 srcPx = unpackSrcPx(p, nw);
+            if (!nw) {
+                float w = 1.0 / float(step);
+                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * w;
+                sumWeight += w;
+            }
+            break;
         }
     }
 
