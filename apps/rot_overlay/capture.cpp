@@ -85,6 +85,7 @@ struct WgcCapture::Impl {
     uint32_t texH = 0;
     std::atomic<uint64_t> capturedFrames{0};
     uint64_t lastConsumedFrame = 0;
+    uint64_t lastWaitedFence = 0;
     std::atomic<double> lastFrameTimeSec{0.0};
 
     void releaseShared()
@@ -324,7 +325,10 @@ bool WgcCapture::acquireLatestFrame(ID3D12CommandQueue* d3d12Queue,
     if (!impl_->sharedTex12 || impl_->fenceValue == 0) {
         return false;
     }
-    d3d12Queue->Wait(impl_->sharedFence12.Get(), impl_->fenceValue);
+    if (impl_->fenceValue != impl_->lastWaitedFence) {
+        d3d12Queue->Wait(impl_->sharedFence12.Get(), impl_->fenceValue);
+        impl_->lastWaitedFence = impl_->fenceValue;
+    }
     *outResource = impl_->sharedTex12.Get();
     *outWidth = impl_->texW;
     *outHeight = impl_->texH;

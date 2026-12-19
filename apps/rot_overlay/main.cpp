@@ -371,6 +371,8 @@ void printHelp()
               << "  --decay-ms <ms>      Leaky high-pass decay tau in ms (default 45)\n"
               << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
               << "  --auto-delay         Enable optical-flow auto delay estimation (implies delay-locked)\n"
+              << "  --max-fps <N>        Overlay FPS cap (default: display Hz; 0 = uncapped)\n"
+              << "  --debug-probe        Print per-probe luma/events/frame-time diagnostics\n"
               << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
               << "  --invert-y           Invert vertical pitch\n"
               << "  --igpu               Prefer low-power/integrated GPU\n\n"
@@ -397,6 +399,8 @@ int main(int argc, char** argv)
     double decayMs = 45.0;
     bool delayLocked = false;
     bool autoDelay = false;
+    bool debugProbe = false;
+    int maxFps = -1; // -1 = auto display refresh rate, 0 = uncapped
     bool invertY = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -418,6 +422,8 @@ int main(int argc, char** argv)
         else if (a == "--decay-ms" && i + 1 < argc) decayMs = std::clamp(std::atof(argv[++i]), 5.0, 500.0);
         else if (a == "--delay-locked") delayLocked = true;
         else if (a == "--auto-delay") { autoDelay = true; delayLocked = true; }
+        else if (a == "--max-fps" && i + 1 < argc) maxFps = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--debug-probe") debugProbe = true;
         else if (a == "--black-borders") cfg.clampBorder = false;
         else if (a == "--invert-y") invertY = true;
         else if (a == "--igpu") lowPower = true;
@@ -505,15 +511,52 @@ int main(int argc, char** argv)
     mouse.setInvertY(invertY);
     mouse.start();
 
+    if (maxFps < 0) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30) {
+            maxFps = static_cast<int>(dm.dmDisplayFrequency);
+        } else {
+            maxFps = 144;
+        }
+    }
+    const double framePeriodSec = (maxFps > 0) ? (1.0 / static_cast<double>(maxFps)) : 0.0;
+    HANDLE paceTimer = nullptr;
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+    if (maxFps > 0) {
+        paceTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!paceTimer) {
+            paceTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+    }
+
     std::cout << "Overlay active on: " << wideToUtf8(targetTitle) << " (" << initW << "x" << initH << ")\n";
-    std::cout << "GPU: " << wideToUtf8(dx.adapterName()) << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
+    std::cout << "GPU: " << wideToUtf8(dx.adapterName())
+              << " | directUAV=" << (dx.directBackbufferUav() ? "Y" : "N")
+              << " | maxFps=" << (maxFps > 0 ? std::to_string(maxFps) : std::string("uncapped"))
+              << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
               << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";
 
     bool pF8 = false, pF9 = false, pF10 = false, pF11 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
     const double tStart = MouseTracker::nowSeconds();
     double lastStatus = tStart;
+    double nextFrameTime = tStart;
+    double lastZCheck = tStart;
+    RECT lastWinRect = wr;
     uint64_t presented = 0;
+    uint64_t skipped = 0;
+    uint64_t lastPresentedCap = UINT64_MAX;
     uint64_t lastProbedCap = 0;
+    uint64_t probeDispatched = 0;
+    uint64_t probePolled = 0;
+    uint64_t menuOpenFrames = 0;
+    AngleDelta lastDelta{};
+    bool lastPassthrough = false;
+    bool cfgDirty = true;
+    double sumRenderUs = 0.0;
+    uint64_t renderSamples = 0;
     DelayEstimator delayEst;
     float probeLuma[DelayEstimator::kGridPixels] = {};
     const double savedCross = (cfg.crosshairRadiusPx > 0.0) ? cfg.crosshairRadiusPx : 12.0;
@@ -534,15 +577,18 @@ int main(int argc, char** argv)
         }
         if (keyJustPressed(VK_F8, pF8)) {
             cfg.enabled = !cfg.enabled;
+            cfgDirty = true;
             std::cout << "[overlay] warp " << (cfg.enabled ? "ON" : "OFF") << "\n";
         }
         if (keyJustPressed(VK_F9, pF9)) {
             cfg.crosshairRadiusPx = (cfg.crosshairRadiusPx > 0.0) ? 0.0 : savedCross;
+            cfgDirty = true;
             std::cout << "[overlay] crosshair lock " << cfg.crosshairRadiusPx << " px\n";
         }
         if (keyJustPressed(VK_F10, pF10)) {
             const bool next = !mouse.delayLocked();
             mouse.setDelayLocked(next);
+            cfgDirty = true;
             std::cout << "[overlay] mode -> " << (next ? "delay-locked" : "leaky") << "\n";
         }
         if (keyJustPressed(VK_F11, pF11)) {
@@ -551,26 +597,41 @@ int main(int argc, char** argv)
                 delayEst.reset();
                 mouse.setDelayLocked(true);
             }
+            cfgDirty = true;
             std::cout << "[overlay] auto-delay " << (autoDelay ? "ON (delay-locked)" : "OFF") << "\n";
         }
-        if (keyJustPressed(VK_OEM_4, pLb)) { cfg.fovYDeg = std::max(20.0, cfg.fovYDeg - 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
-        if (keyJustPressed(VK_OEM_6, pRb)) { cfg.fovYDeg = std::min(140.0, cfg.fovYDeg + 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
+        if (keyJustPressed(VK_OEM_4, pLb)) { cfg.fovYDeg = std::max(20.0, cfg.fovYDeg - 5.0); cfgDirty = true; std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
+        if (keyJustPressed(VK_OEM_6, pRb)) { cfg.fovYDeg = std::min(140.0, cfg.fovYDeg + 5.0); cfgDirty = true; std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
         if (keyJustPressed(VK_OEM_MINUS, pMinus)) {
             if (mouse.delayLocked()) { mouse.setDelayMs(std::max(0.0, mouse.delayMs() - 5.0)); std::cout << "[overlay] delay=" << mouse.delayMs() << " ms\n"; }
             else { mouse.setDecayMs(std::max(5.0, mouse.decayMs() - 5.0)); std::cout << "[overlay] decay=" << mouse.decayMs() << " ms\n"; }
+            cfgDirty = true;
         }
         if (keyJustPressed(VK_OEM_PLUS, pPlus)) {
             if (mouse.delayLocked()) { mouse.setDelayMs(std::min(250.0, mouse.delayMs() + 5.0)); std::cout << "[overlay] delay=" << mouse.delayMs() << " ms\n"; }
             else { mouse.setDecayMs(std::min(500.0, mouse.decayMs() + 5.0)); std::cout << "[overlay] decay=" << mouse.decayMs() << " ms\n"; }
+            cfgDirty = true;
         }
 
-        // Keep overlay aligned with target window.
+        // Only call SetWindowPos / ResizeBuffers when the target window actually moves or resizes,
+        // plus a lightweight z-order refresh every 0.5 s so DWM isn't hammered every frame.
+        const double loopNow = MouseTracker::nowSeconds();
         RECT tr{};
         if (getVisibleWindowRect(targetHwnd, tr)) {
-            const int tw = std::max<int>(64, tr.right - tr.left);
-            const int th = std::max<int>(64, tr.bottom - tr.top);
-            SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th));
+            const bool rectChanged = (tr.left != lastWinRect.left || tr.top != lastWinRect.top ||
+                                      tr.right != lastWinRect.right || tr.bottom != lastWinRect.bottom);
+            if (rectChanged) {
+                const int tw = std::max<int>(64, tr.right - tr.left);
+                const int th = std::max<int>(64, tr.bottom - tr.top);
+                SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th));
+                lastWinRect = tr;
+                lastZCheck = loopNow;
+                cfgDirty = true;
+            } else if (loopNow - lastZCheck >= 0.5) {
+                SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                lastZCheck = loopNow;
+            }
         }
 
         ID3D12Resource* src = nullptr;
@@ -578,21 +639,59 @@ int main(int argc, char** argv)
         uint64_t capNum = 0;
         if (capture.acquireLatestFrame(dx.queue(), &src, &sw, &sh, &capNum)) {
             const bool menuOpen = isCursorVisible();
+            if (menuOpen) ++menuOpenFrames;
             const bool passthrough = (!cfg.enabled || menuOpen);
             const AngleDelta delta = passthrough ? AngleDelta{} : mouse.sampleWarpDelta();
             const bool needProbe = autoDelay && !menuOpen && (capNum != lastProbedCap);
-            if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough,
-                                    needProbe, capture.lastFrameTimeSec())) {
-                ++presented;
-                if (needProbe) lastProbedCap = capNum;
+            const bool unchanged = !cfgDirty && !needProbe && (capNum == lastPresentedCap) &&
+                                   (passthrough == lastPassthrough) &&
+                                   (std::fabs(delta.yawRad - lastDelta.yawRad) < 1e-6) &&
+                                   (std::fabs(delta.pitchRad - lastDelta.pitchRad) < 1e-6);
+            if (unchanged) {
+                ++skipped;
+                if (framePeriodSec == 0.0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(250));
+                }
+            } else {
+                const double t0 = debugProbe ? MouseTracker::nowSeconds() : 0.0;
+                if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough,
+                                        needProbe, capture.lastFrameTimeSec())) {
+                    if (debugProbe) {
+                        sumRenderUs += (MouseTracker::nowSeconds() - t0) * 1e6;
+                        ++renderSamples;
+                    }
+                    ++presented;
+                    lastPresentedCap = capNum;
+                    lastDelta = delta;
+                    lastPassthrough = passthrough;
+                    cfgDirty = false;
+                    if (needProbe) {
+                        lastProbedCap = capNum;
+                        ++probeDispatched;
+                    }
+                }
             }
             if (autoDelay) {
                 double pTime = 0.0;
                 if (dx.pollLumaProbe(probeLuma, pTime)) {
+                    ++probePolled;
                     const double aspect = (sh > 0) ? (static_cast<double>(sw) / static_cast<double>(sh)) : (16.0 / 9.0);
                     const DelayEstimate est = delayEst.update(pTime, probeLuma, cfg.fovYDeg, aspect, mouse);
                     if (est.locked) {
                         mouse.setDelayMs(est.delayMs);
+                    }
+                    if (debugProbe && (probePolled <= 10 || (probePolled % 20 == 0))) {
+                        double lmin = probeLuma[0], lmax = probeLuma[0], lsum = 0.0;
+                        for (uint32_t i = 0; i < DelayEstimator::kGridPixels; ++i) {
+                            lmin = std::min(lmin, static_cast<double>(probeLuma[i]));
+                            lmax = std::max(lmax, static_cast<double>(probeLuma[i]));
+                            lsum += probeLuma[i];
+                        }
+                        std::cout << "[probe #" << probePolled << "] luma=[" << lmin << "," << lmax
+                                  << ",avg=" << (lsum / DelayEstimator::kGridPixels)
+                                  << "] ev=" << est.motionEvents
+                                  << " delay=" << est.delayMs << "ms conf=" << est.confidence
+                                  << " lock=" << (est.locked ? "Y" : "N") << "\n";
                     }
                 }
             }
@@ -610,6 +709,15 @@ int main(int argc, char** argv)
                 std::cout << " autoDelay=" << est.delayMs << "ms(conf=" << est.confidence
                           << ",lock=" << (est.locked ? "Y" : "N") << ")";
             }
+            if (debugProbe) {
+                const double avgUs = (renderSamples > 0) ? (sumRenderUs / renderSamples) : 0.0;
+                std::cout << " [dbg: skipped=" << skipped
+                          << " menuFrames=" << menuOpenFrames
+                          << " probeSent=" << probeDispatched
+                          << " probeGot=" << probePolled
+                          << " ev=" << delayEst.current().motionEvents
+                          << " avgFrameMs=" << (avgUs / 1000.0) << "]";
+            }
             std::cout << "\n";
             lastStatus = now;
         }
@@ -617,10 +725,33 @@ int main(int argc, char** argv)
             std::cout << "SMOKE RESULT: presented=" << presented
                       << " captured=" << capture.capturedFrames()
                       << " mouseSamples=" << mouse.sampleCount()
+                      << " skipped=" << skipped
                       << " elapsed=" << (now - tStart) << "s\n";
             break;
         }
+
+        // Low-CPU high-resolution pacing to display Hz (or --max-fps).
+        if (framePeriodSec > 0.0) {
+            nextFrameTime += framePeriodSec;
+            const double after = MouseTracker::nowSeconds();
+            if (nextFrameTime < after - framePeriodSec) {
+                nextFrameTime = after + framePeriodSec;
+            }
+            const double waitSec = nextFrameTime - after;
+            if (waitSec > 0.0002) {
+                if (paceTimer) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -static_cast<LONGLONG>(waitSec * 1e7);
+                    SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE);
+                    WaitForSingleObject(paceTimer, 50);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(waitSec * 1e6)));
+                }
+            }
+        }
     }
+
+    if (paceTimer) CloseHandle(paceTimer);
 
     mouse.stop();
     capture.stop();

@@ -80,6 +80,7 @@ public:
     ID3D12CommandQueue* queue() const { return queue_.Get(); }
     LUID adapterLuid() const { return adapterLuid_; }
     const std::wstring& adapterName() const { return adapterName_; }
+    bool directBackbufferUav() const { return directBackbufferUav_; }
     const std::string& lastError() const { return lastError_; }
 
 private:
@@ -96,6 +97,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swapchain_;
     HANDLE waitable_ = nullptr;
     bool allowTearing_ = false;
+    bool directBackbufferUav_ = false;
     LUID adapterLuid_{};
     std::wstring adapterName_;
 
@@ -126,6 +128,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> workOut_;
     uint32_t workW_ = 0;
     uint32_t workH_ = 0;
+
+    // Cached per-slot descriptor keys to avoid CreateSRV/CreateUAV every frame.
+    const ID3D12Resource* cachedSrc_[kFrames] = {};
+    DXGI_FORMAT cachedSrcFmt_[kFrames] = {};
+    const ID3D12Resource* cachedOut_[kFrames] = {};
+    const ID3D12Resource* cachedProbeSrc_[kFrames] = {};
+    DXGI_FORMAT cachedProbeFmt_[kFrames] = {};
+    bool cachedProbeUav_[kFrames] = {};
 
     uint32_t scW_ = 0;
     uint32_t scH_ = 0;
