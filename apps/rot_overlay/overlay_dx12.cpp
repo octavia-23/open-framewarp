@@ -1,6 +1,7 @@
 #include "overlay_dx12.hpp"
 
 #include "rot_warp_dxil.h"
+#include "luma_probe_dxil.h"
 
 #include <algorithm>
 #include <cmath>
@@ -187,9 +188,17 @@ bool RotOverlayDx12::createPipeline()
         return false;
     }
 
+    D3D12_COMPUTE_PIPELINE_STATE_DESC probeDesc{};
+    probeDesc.pRootSignature = rootSig_.Get();
+    probeDesc.CS = {g_luma_probe_dxil, sizeof(g_luma_probe_dxil)};
+    if (FAILED(device_->CreateComputePipelineState(&probeDesc, IID_PPV_ARGS(&probePso_)))) {
+        lastError_ = "CreateComputePipelineState(luma_probe) failed";
+        return false;
+    }
+
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kFrames * 2;
+    hd.NumDescriptors = kFrames * 4; // per-frame: warp SRV, warp UAV, probe SRV, probe UAV
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) {
         lastError_ = "CreateDescriptorHeap failed";
@@ -207,14 +216,37 @@ bool RotOverlayDx12::createPipeline()
     cbd.SampleDesc = {1, 0};
     cbd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     if (FAILED(device_->CreateCommittedResource(&uh, D3D12_HEAP_FLAG_NONE, &cbd,
-                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb_)))) {
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&cb_))) ||
+        FAILED(device_->CreateCommittedResource(&uh, D3D12_HEAP_FLAG_NONE, &cbd,
+                                                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&probeCb_)))) {
         lastError_ = "CreateCommittedResource(CB) failed";
         return false;
     }
     D3D12_RANGE none{0, 0};
-    if (FAILED(cb_->Map(0, &none, reinterpret_cast<void**>(&cbMapped_)))) {
+    if (FAILED(cb_->Map(0, &none, reinterpret_cast<void**>(&cbMapped_))) ||
+        FAILED(probeCb_->Map(0, &none, reinterpret_cast<void**>(&probeCbMapped_)))) {
         lastError_ = "CB Map failed";
         return false;
+    }
+
+    constexpr UINT64 kProbeBytes = 64ull * 36ull * sizeof(float);
+    D3D12_HEAP_PROPERTIES dh{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_HEAP_PROPERTIES rh{D3D12_HEAP_TYPE_READBACK};
+    D3D12_RESOURCE_DESC pbd = cbd;
+    pbd.Width = kProbeBytes;
+    pbd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (FAILED(device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &pbd,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&probeBuf_)))) {
+        lastError_ = "CreateCommittedResource(probeBuf) failed";
+        return false;
+    }
+    pbd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        if (FAILED(device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &pbd,
+                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&probeReadback_[i])))) {
+            lastError_ = "CreateCommittedResource(probeReadback) failed";
+            return false;
+        }
     }
     return true;
 }
@@ -319,7 +351,9 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
                                       uint32_t srcH,
                                       const AngleDelta& delta,
                                       const OverlaySettings& cfg,
-                                      bool passthrough)
+                                      bool passthrough,
+                                      bool runLumaProbe,
+                                      double captureTimeSec)
 {
     if (!swapchain_ || !src || srcW == 0 || srcH == 0) {
         return false;
@@ -341,7 +375,7 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     std::memcpy(cbMapped_ + static_cast<size_t>(fi) * kCbStride, &c, sizeof(c));
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = heap_->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(fi * 2u) * descStride_;
+    srvCpu.ptr += static_cast<SIZE_T>(fi * 4u) * descStride_;
     D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpu;
     uavCpu.ptr += descStride_;
 
@@ -357,6 +391,27 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     device_->CreateUnorderedAccessView(workOut_.Get(), nullptr, &uavd, uavCpu);
 
+    uint32_t ps = 0;
+    const bool doProbe = runLumaProbe && probePso_ && probeBuf_;
+    if (doProbe) {
+        ps = probeSlot_;
+        if (!probePending_[ps] || fence_->GetCompletedValue() >= probeFence_[ps]) {
+            const uint32_t pConsts[4] = {srcW, srcH, 64u, 36u};
+            std::memcpy(probeCbMapped_ + static_cast<size_t>(ps) * kCbStride, pConsts, sizeof(pConsts));
+            D3D12_CPU_DESCRIPTOR_HANDLE pSrvCpu = srvCpu;
+            pSrvCpu.ptr += static_cast<SIZE_T>(2) * descStride_;
+            D3D12_CPU_DESCRIPTOR_HANDLE pUavCpu = pSrvCpu;
+            pUavCpu.ptr += descStride_;
+            device_->CreateShaderResourceView(src, &srvd, pSrvCpu);
+            D3D12_UNORDERED_ACCESS_VIEW_DESC pUavd{};
+            pUavd.Format = DXGI_FORMAT_UNKNOWN;
+            pUavd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            pUavd.Buffer.NumElements = 64u * 36u;
+            pUavd.Buffer.StructureByteStride = sizeof(float);
+            device_->CreateUnorderedAccessView(probeBuf_.Get(), nullptr, &pUavd, pUavCpu);
+        }
+    }
+
     allocs_[fi]->Reset();
     cmd_->Reset(allocs_[fi].Get(), pso_.Get());
 
@@ -370,12 +425,31 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     cmd_->SetComputeRootSignature(rootSig_.Get());
     cmd_->SetComputeRootConstantBufferView(0, cb_->GetGPUVirtualAddress() + static_cast<size_t>(fi) * kCbStride);
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = heap_->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<SIZE_T>(fi * 2u) * descStride_;
+    srvGpu.ptr += static_cast<SIZE_T>(fi * 4u) * descStride_;
     D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpu;
     uavGpu.ptr += descStride_;
     cmd_->SetComputeRootDescriptorTable(1, srvGpu);
     cmd_->SetComputeRootDescriptorTable(2, uavGpu);
     cmd_->Dispatch((scW_ + 7u) / 8u, (scH_ + 7u) / 8u, 1);
+
+    const bool submitProbe = doProbe && (!probePending_[ps] || fence_->GetCompletedValue() >= probeFence_[ps]);
+    if (submitProbe) {
+        D3D12_GPU_DESCRIPTOR_HANDLE pSrvGpu = srvGpu;
+        pSrvGpu.ptr += static_cast<SIZE_T>(2) * descStride_;
+        D3D12_GPU_DESCRIPTOR_HANDLE pUavGpu = pSrvGpu;
+        pUavGpu.ptr += descStride_;
+        cmd_->SetPipelineState(probePso_.Get());
+        cmd_->SetComputeRootConstantBufferView(0, probeCb_->GetGPUVirtualAddress() + static_cast<size_t>(ps) * kCbStride);
+        cmd_->SetComputeRootDescriptorTable(1, pSrvGpu);
+        cmd_->SetComputeRootDescriptorTable(2, pUavGpu);
+        cmd_->Dispatch(8, 5, 1);
+
+        auto toCopy = transition(probeBuf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd_->ResourceBarrier(1, &toCopy);
+        cmd_->CopyBufferRegion(probeReadback_[ps].Get(), 0, probeBuf_.Get(), 0, 64ull * 36ull * sizeof(float));
+        auto backUav = transition(probeBuf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd_->ResourceBarrier(1, &backUav);
+    }
 
     D3D12_RESOURCE_BARRIER barriers[2] = {
         transition(workOut_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -401,7 +475,37 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     swapchain_->Present(0, allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u);
     frameFence_[fi] = ++fenceValue_;
     queue_->Signal(fence_.Get(), frameFence_[fi]);
+    if (submitProbe) {
+        probeFence_[ps] = frameFence_[fi];
+        probeTime_[ps] = captureTimeSec;
+        probePending_[ps] = true;
+        probeSlot_ = (ps + 1u) % kFrames;
+    }
     return true;
+}
+
+bool RotOverlayDx12::pollLumaProbe(float outLuma[64 * 36], double& outCaptureTimeSec)
+{
+    if (!fence_ || !outLuma) {
+        return false;
+    }
+    const uint64_t completed = fence_->GetCompletedValue();
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        if (probePending_[i] && completed >= probeFence_[i]) {
+            void* p = nullptr;
+            D3D12_RANGE rd{0, 64ull * 36ull * sizeof(float)};
+            if (SUCCEEDED(probeReadback_[i]->Map(0, &rd, &p)) && p) {
+                std::memcpy(outLuma, p, 64ull * 36ull * sizeof(float));
+                D3D12_RANGE none{0, 0};
+                probeReadback_[i]->Unmap(0, &none);
+                outCaptureTimeSec = probeTime_[i];
+                probePending_[i] = false;
+                return true;
+            }
+            probePending_[i] = false;
+        }
+    }
+    return false;
 }
 
 bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
@@ -573,7 +677,19 @@ void RotOverlayDx12::shutdown()
         cbMapped_ = nullptr;
     }
     cb_.Reset();
+    if (probeCbMapped_ && probeCb_) {
+        probeCb_->Unmap(0, nullptr);
+        probeCbMapped_ = nullptr;
+    }
+    probeCb_.Reset();
+    probeBuf_.Reset();
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        probeReadback_[i].Reset();
+        probePending_[i] = false;
+        probeFence_[i] = 0;
+    }
     heap_.Reset();
+    probePso_.Reset();
     pso_.Reset();
     rootSig_.Reset();
     for (uint32_t i = 0; i < kFrames; ++i) {

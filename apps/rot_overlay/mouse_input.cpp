@@ -188,6 +188,39 @@ AngleDelta MouseTracker::sampleWarpDelta(double nowSec)
     };
 }
 
+AngleDelta MouseTracker::queryDeltaBetween(double t0Sec, double t1Sec) const
+{
+    const uint64_t w = writeIdx_.load(std::memory_order_acquire);
+    if (w == 0) {
+        return {};
+    }
+    const uint64_t avail = std::min<uint64_t>(w, kRingSize);
+    auto sampleAt = [&](double t) -> AngleDelta {
+        const Sample oldest = ring_[(w - avail) % kRingSize];
+        const Sample newest = ring_[(w - 1) % kRingSize];
+        if (t <= oldest.tSec) return {oldest.cumYawRad, oldest.cumPitchRad};
+        if (t >= newest.tSec) return {newest.cumYawRad, newest.cumPitchRad};
+        // Walk backward to bracket [s0, s1] with s0.tSec <= t <= s1.tSec.
+        Sample s1 = newest;
+        for (uint64_t back = 2; back <= avail; ++back) {
+            const Sample s0 = ring_[(w - back) % kRingSize];
+            if (s0.tSec <= t) {
+                const double span = s1.tSec - s0.tSec;
+                const double a = (span > 1e-6) ? std::clamp((t - s0.tSec) / span, 0.0, 1.0) : 0.0;
+                return {
+                    s0.cumYawRad + (s1.cumYawRad - s0.cumYawRad) * a,
+                    s0.cumPitchRad + (s1.cumPitchRad - s0.cumPitchRad) * a,
+                };
+            }
+            s1 = s0;
+        }
+        return {oldest.cumYawRad, oldest.cumPitchRad};
+    };
+    const AngleDelta a0 = sampleAt(t0Sec);
+    const AngleDelta a1 = sampleAt(t1Sec);
+    return {a1.yawRad - a0.yawRad, a1.pitchRad - a0.pitchRad};
+}
+
 void MouseTracker::threadMain()
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);

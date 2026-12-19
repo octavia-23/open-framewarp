@@ -56,6 +56,9 @@ public:
     // Computes current clamped warp angle at `nowSec` (or QPC now when `nowSec < 0`).
     AngleDelta sampleWarpDelta(double nowSec = -1.0);
 
+    // Returns cumulative raw mouse angle delta between two timestamps [t0Sec, t1Sec] from the ring.
+    AngleDelta queryDeltaBetween(double t0Sec, double t1Sec) const;
+
     static double nowSeconds();
 
 private:

@@ -52,13 +52,20 @@ public:
 
     // Renders one pure-rotation warp pass from `src` (in `srcState`) into the swapchain backbuffer
     // and presents immediately (tearing-allowed when supported).
+    // When `runLumaProbe` is true, also dispatches the 64x36 box-averaged luma probe into a readback
+    // buffer; callers can poll `pollLumaProbe()` asynchronously without stalling.
     bool renderAndPresent(ID3D12Resource* src,
                           D3D12_RESOURCE_STATES srcState,
                           uint32_t srcW,
                           uint32_t srcH,
                           const AngleDelta& delta,
                           const OverlaySettings& cfg,
-                          bool passthrough);
+                          bool passthrough,
+                          bool runLumaProbe = false,
+                          double captureTimeSec = 0.0);
+
+    // Non-blocking poll for a completed 64x36 luma probe buffer (2,304 floats).
+    bool pollLumaProbe(float outLuma[64 * 36], double& outCaptureTimeSec);
 
     // Offscreen GPU test entrypoint used by --selftest.
     bool runOffscreenTest(uint32_t width, uint32_t height,
@@ -102,11 +109,20 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> probePso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
     uint32_t descStride_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> cb_;
     uint8_t* cbMapped_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> probeCb_;
+    uint8_t* probeCbMapped_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> probeBuf_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> probeReadback_[kFrames];
+    uint64_t probeFence_[kFrames] = {};
+    double probeTime_[kFrames] = {};
+    bool probePending_[kFrames] = {};
+    uint32_t probeSlot_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> workOut_;
     uint32_t workW_ = 0;
     uint32_t workH_ = 0;

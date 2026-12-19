@@ -1,4 +1,5 @@
 #include "capture.hpp"
+#include "delay_estimator.hpp"
 #include "mouse_input.hpp"
 #include "overlay_dx12.hpp"
 
@@ -281,6 +282,64 @@ int runSelftest(bool lowPower)
         }
     }
 
+    // 4. Optical-flow auto-delay estimator proof (Test 6): recover 33 ms, 67 ms, and 133 ms (4x MFG).
+    {
+        std::cout << "\n[Test 6] Auto optical-flow delay estimator (64x36 luma cross-correlation):\n";
+        const double aspect = static_cast<double>(W) / static_cast<double>(H);
+        const double pvfovRad = fovYDeg * kPi / 180.0;
+        const double pTanY = std::tan(pvfovRad * 0.5);
+        const double pTanX = pTanY * aspect;
+
+        auto renderGrid = [&](double yawRad, double pitchRad, std::array<float, DelayEstimator::kGridPixels>& outGrid) {
+            // Smooth multi-frequency texture so block matching is well-conditioned.
+            for (uint32_t y = 0; y < DelayEstimator::kGridH; ++y) {
+                for (uint32_t x = 0; x < DelayEstimator::kGridW; ++x) {
+                    const double nx = (static_cast<double>(x) + 0.5) / DelayEstimator::kGridW * 2.0 - 1.0;
+                    const double ny = (static_cast<double>(y) + 0.5) / DelayEstimator::kGridH * 2.0 - 1.0;
+                    const double az = std::atan(nx * pTanX) + yawRad;
+                    const double el = std::atan(-ny * pTanY) + pitchRad;
+                    const double v = 0.5
+                        + 0.22 * std::sin(az * 7.0) * std::cos(el * 6.0)
+                        + 0.18 * std::cos(az * 13.0 + el * 9.0)
+                        + 0.10 * std::sin(az * 21.0 - el * 15.0);
+                    outGrid[static_cast<size_t>(y) * DelayEstimator::kGridW + x] = static_cast<float>(v);
+                }
+            }
+        };
+
+        for (double trueDelayMs : {33.0, 67.0, 133.0}) {
+            MouseTracker mt;
+            mt.setDegPerCount(0.05);
+            // Generate rich non-periodic yaw+pitch motion profile at 1 kHz over 1.6 seconds.
+            for (int ms = 0; ms <= 1600; ++ms) {
+                const double t = ms * 0.001;
+                const double vx = std::sin(t * 11.3) * 1.6 + std::cos(t * 23.7) * 0.9;
+                const double vy = std::cos(t * 9.1) * 1.2 + std::sin(t * 19.4) * 0.7;
+                const int mdx = static_cast<int>(std::lround(vx * 3.0));
+                const int mdy = static_cast<int>(std::lround(vy * 3.0));
+                if (mdx != 0 || mdy != 0) mt.injectSample(t, mdx, mdy);
+            }
+
+            DelayEstimator est;
+            std::array<float, DelayEstimator::kGridPixels> grid{};
+            DelayEstimate last{};
+            // Simulate 30 FPS captured frames arriving `trueDelayMs` late.
+            for (int ms = 200; ms <= 1550; ms += 33) {
+                const double tCap = ms * 0.001;
+                const double tRender = tCap - trueDelayMs * 0.001;
+                const AngleDelta pose = mt.queryDeltaBetween(0.0, tRender);
+                renderGrid(pose.yawRad, pose.pitchRad, grid);
+                last = est.update(tCap, grid.data(), fovYDeg, aspect, mt);
+            }
+            const double errMs = std::fabs(last.delayMs - trueDelayMs);
+            std::cout << "  true=" << trueDelayMs << " ms -> est=" << last.delayMs
+                      << " ms (err=" << errMs << " ms, conf=" << last.confidence
+                      << ", events=" << last.motionEvents << ")\n";
+            check(last.locked && last.confidence >= 0.65, "auto-delay locks with high confidence");
+            check(errMs <= 8.0, "auto-delay within +/- 8 ms of ground truth");
+        }
+    }
+
     std::cout << "\nrot_overlay selftest: " << passed << " passed, " << failed << " failed.\n";
     return failed == 0 ? 0 : 1;
 }
@@ -311,11 +370,12 @@ void printHelp()
               << "  --delay-ms <ms>      Delay-locked ring window in ms (default 33)\n"
               << "  --decay-ms <ms>      Leaky high-pass decay tau in ms (default 45)\n"
               << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
+              << "  --auto-delay         Enable optical-flow auto delay estimation (implies delay-locked)\n"
               << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
               << "  --invert-y           Invert vertical pitch\n"
               << "  --igpu               Prefer low-power/integrated GPU\n\n"
               << "Hotkeys:\n"
-              << "  F8 toggle warp | F9 toggle crosshair lock | F10 leaky <-> delay-locked\n"
+              << "  F8 toggle warp | F9 toggle crosshair lock | F10 leaky <-> delay-locked | F11 auto-delay\n"
               << "  [ / ] FOV -/+ 5 deg | - / = decay or delay -/+ 5 ms | Ctrl+Shift+Q quit\n";
 }
 
@@ -336,6 +396,7 @@ int main(int argc, char** argv)
     double delayMs = 33.0;
     double decayMs = 45.0;
     bool delayLocked = false;
+    bool autoDelay = false;
     bool invertY = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -356,6 +417,7 @@ int main(int argc, char** argv)
         else if (a == "--delay-ms" && i + 1 < argc) delayMs = std::clamp(std::atof(argv[++i]), 0.0, 250.0);
         else if (a == "--decay-ms" && i + 1 < argc) decayMs = std::clamp(std::atof(argv[++i]), 5.0, 500.0);
         else if (a == "--delay-locked") delayLocked = true;
+        else if (a == "--auto-delay") { autoDelay = true; delayLocked = true; }
         else if (a == "--black-borders") cfg.clampBorder = false;
         else if (a == "--invert-y") invertY = true;
         else if (a == "--igpu") lowPower = true;
@@ -447,10 +509,13 @@ int main(int argc, char** argv)
     std::cout << "GPU: " << wideToUtf8(dx.adapterName()) << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
               << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";
 
-    bool pF8 = false, pF9 = false, pF10 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
+    bool pF8 = false, pF9 = false, pF10 = false, pF11 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
     const double tStart = MouseTracker::nowSeconds();
     double lastStatus = tStart;
     uint64_t presented = 0;
+    uint64_t lastProbedCap = 0;
+    DelayEstimator delayEst;
+    float probeLuma[DelayEstimator::kGridPixels] = {};
     const double savedCross = (cfg.crosshairRadiusPx > 0.0) ? cfg.crosshairRadiusPx : 12.0;
 
     MSG msg{};
@@ -480,6 +545,14 @@ int main(int argc, char** argv)
             mouse.setDelayLocked(next);
             std::cout << "[overlay] mode -> " << (next ? "delay-locked" : "leaky") << "\n";
         }
+        if (keyJustPressed(VK_F11, pF11)) {
+            autoDelay = !autoDelay;
+            if (autoDelay) {
+                delayEst.reset();
+                mouse.setDelayLocked(true);
+            }
+            std::cout << "[overlay] auto-delay " << (autoDelay ? "ON (delay-locked)" : "OFF") << "\n";
+        }
         if (keyJustPressed(VK_OEM_4, pLb)) { cfg.fovYDeg = std::max(20.0, cfg.fovYDeg - 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
         if (keyJustPressed(VK_OEM_6, pRb)) { cfg.fovYDeg = std::min(140.0, cfg.fovYDeg + 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
         if (keyJustPressed(VK_OEM_MINUS, pMinus)) {
@@ -507,8 +580,21 @@ int main(int argc, char** argv)
             const bool menuOpen = isCursorVisible();
             const bool passthrough = (!cfg.enabled || menuOpen);
             const AngleDelta delta = passthrough ? AngleDelta{} : mouse.sampleWarpDelta();
-            if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough)) {
+            const bool needProbe = autoDelay && !menuOpen && (capNum != lastProbedCap);
+            if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough,
+                                    needProbe, capture.lastFrameTimeSec())) {
                 ++presented;
+                if (needProbe) lastProbedCap = capNum;
+            }
+            if (autoDelay) {
+                double pTime = 0.0;
+                if (dx.pollLumaProbe(probeLuma, pTime)) {
+                    const double aspect = (sh > 0) ? (static_cast<double>(sw) / static_cast<double>(sh)) : (16.0 / 9.0);
+                    const DelayEstimate est = delayEst.update(pTime, probeLuma, cfg.fovYDeg, aspect, mouse);
+                    if (est.locked) {
+                        mouse.setDelayMs(est.delayMs);
+                    }
+                }
             }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -518,7 +604,13 @@ int main(int argc, char** argv)
         if (now - lastStatus >= 1.0) {
             std::cout << "[overlay] presented=" << presented
                       << " captured=" << capture.capturedFrames()
-                      << " mouseSamples=" << mouse.sampleCount() << "\n";
+                      << " mouseSamples=" << mouse.sampleCount();
+            if (autoDelay) {
+                const auto est = delayEst.current();
+                std::cout << " autoDelay=" << est.delayMs << "ms(conf=" << est.confidence
+                          << ",lock=" << (est.locked ? "Y" : "N") << ")";
+            }
+            std::cout << "\n";
             lastStatus = now;
         }
         if (smoke && (now - tStart >= smokeSec)) {
