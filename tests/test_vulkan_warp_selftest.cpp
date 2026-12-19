@@ -1206,7 +1206,8 @@ int main()
         uploadAll(depthA);
     }
 
-    // Test 13: Genuine Vulkan 1.1 device created WITHOUT shaderBufferInt64Atomics (auto 32-bit fallback).
+    // Test 13: Genuine Vulkan 1.1 device created WITHOUT shaderBufferInt64Atomics —
+    // confirms auto 32-bit fallback AND executes a real NeighborInpaint render + readback on dev11.
     {
         VkPhysicalDeviceFeatures noI64Feats{};
         VkDeviceCreateInfo dci11{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -1216,16 +1217,224 @@ int main()
         VkDevice dev11 = VK_NULL_HANDLE;
         CHECK(vkCreateDevice(gpu, &dci11, nullptr, &dev11) == VK_SUCCESS);
         if (dev11) {
+            auto gdpa11 = [&](auto& fn, const char* name) {
+                fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(vkGetDeviceProcAddr(dev11, name));
+            };
+            PFN_vkDestroyDevice pDestroyDev11 = nullptr;
+            PFN_vkGetDeviceQueue pGetQ11 = nullptr;
+            PFN_vkCreateCommandPool pCreatePool11 = nullptr;
+            PFN_vkDestroyCommandPool pDestroyPool11 = nullptr;
+            PFN_vkAllocateCommandBuffers pAllocCmd11 = nullptr;
+            PFN_vkBeginCommandBuffer pBeginCmd11 = nullptr;
+            PFN_vkEndCommandBuffer pEndCmd11 = nullptr;
+            PFN_vkQueueSubmit pSubmit11 = nullptr;
+            PFN_vkQueueWaitIdle pWaitIdle11 = nullptr;
+            PFN_vkCreateImage pCreateImg11 = nullptr;
+            PFN_vkDestroyImage pDestroyImg11 = nullptr;
+            PFN_vkCreateImageView pCreateView11 = nullptr;
+            PFN_vkDestroyImageView pDestroyView11 = nullptr;
+            PFN_vkGetImageMemoryRequirements pGetImgReq11 = nullptr;
+            PFN_vkCreateBuffer pCreateBuf11 = nullptr;
+            PFN_vkDestroyBuffer pDestroyBuf11 = nullptr;
+            PFN_vkGetBufferMemoryRequirements pGetBufReq11 = nullptr;
+            PFN_vkAllocateMemory pAllocMem11 = nullptr;
+            PFN_vkFreeMemory pFreeMem11 = nullptr;
+            PFN_vkBindImageMemory pBindImg11 = nullptr;
+            PFN_vkBindBufferMemory pBindBuf11 = nullptr;
+            PFN_vkMapMemory pMap11 = nullptr;
+            PFN_vkUnmapMemory pUnmap11 = nullptr;
+            PFN_vkCmdPipelineBarrier pBarrier11 = nullptr;
+            PFN_vkCmdCopyBufferToImage pCopyB2I11 = nullptr;
+            PFN_vkCmdCopyImageToBuffer pCopyI2B11 = nullptr;
+            gdpa11(pDestroyDev11, "vkDestroyDevice");
+            gdpa11(pGetQ11, "vkGetDeviceQueue");
+            gdpa11(pCreatePool11, "vkCreateCommandPool");
+            gdpa11(pDestroyPool11, "vkDestroyCommandPool");
+            gdpa11(pAllocCmd11, "vkAllocateCommandBuffers");
+            gdpa11(pBeginCmd11, "vkBeginCommandBuffer");
+            gdpa11(pEndCmd11, "vkEndCommandBuffer");
+            gdpa11(pSubmit11, "vkQueueSubmit");
+            gdpa11(pWaitIdle11, "vkQueueWaitIdle");
+            gdpa11(pCreateImg11, "vkCreateImage");
+            gdpa11(pDestroyImg11, "vkDestroyImage");
+            gdpa11(pCreateView11, "vkCreateImageView");
+            gdpa11(pDestroyView11, "vkDestroyImageView");
+            gdpa11(pGetImgReq11, "vkGetImageMemoryRequirements");
+            gdpa11(pCreateBuf11, "vkCreateBuffer");
+            gdpa11(pDestroyBuf11, "vkDestroyBuffer");
+            gdpa11(pGetBufReq11, "vkGetBufferMemoryRequirements");
+            gdpa11(pAllocMem11, "vkAllocateMemory");
+            gdpa11(pFreeMem11, "vkFreeMemory");
+            gdpa11(pBindImg11, "vkBindImageMemory");
+            gdpa11(pBindBuf11, "vkBindBufferMemory");
+            gdpa11(pMap11, "vkMapMemory");
+            gdpa11(pUnmap11, "vkUnmapMemory");
+            gdpa11(pBarrier11, "vkCmdPipelineBarrier");
+            gdpa11(pCopyB2I11, "vkCmdCopyBufferToImage");
+            gdpa11(pCopyI2B11, "vkCmdCopyImageToBuffer");
+
             VulkanFrameWarp warp11;
             auto wci11 = wci;
             wci11.device = dev11;
             wci11.hasBufferInt64Atomics = false;
             wci11.forceScatter32 = false; // Must auto-select 32-bit path!
             CHECK(warp11.init(wci11) && warp11.usingScatter32());
-            std::cout << "[Test 13] Vulkan 1.1 no-int64 device auto-fallback: usingScatter32="
-                      << (warp11.usingScatter32() ? "YES" : "NO") << "\n";
+
+            VkQueue q11 = VK_NULL_HANDLE;
+            pGetQ11(dev11, queueFamily, 0, &q11);
+            VkCommandPoolCreateInfo cp11{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            cp11.queueFamilyIndex = queueFamily;
+            cp11.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            VkCommandPool pool11 = VK_NULL_HANDLE;
+            CHECK(pCreatePool11(dev11, &cp11, nullptr, &pool11) == VK_SUCCESS);
+            VkCommandBufferAllocateInfo cba11{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            cba11.commandPool = pool11;
+            cba11.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            cba11.commandBufferCount = 1;
+            VkCommandBuffer cmd11 = VK_NULL_HANDLE;
+            CHECK(pAllocCmd11(dev11, &cba11, &cmd11) == VK_SUCCESS);
+
+            auto makeBuf11 = [&](VkDeviceSize size, VkBufferUsageFlags usage, GpuBuffer& b) {
+                b.size = size;
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bci.size = size;
+                bci.usage = usage;
+                CHECK(pCreateBuf11(dev11, &bci, nullptr, &b.buffer) == VK_SUCCESS);
+                VkMemoryRequirements req{};
+                pGetBufReq11(dev11, b.buffer, &req);
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = findMemType(memProps, req.memoryTypeBits,
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                CHECK(pAllocMem11(dev11, &ai, nullptr, &b.memory) == VK_SUCCESS);
+                CHECK(pBindBuf11(dev11, b.buffer, b.memory, 0) == VK_SUCCESS);
+                CHECK(pMap11(dev11, b.memory, 0, size, 0, &b.mapped) == VK_SUCCESS);
+            };
+            auto makeImg11 = [&](VkFormat fmt, VkImageUsageFlags usage, GpuImage& img) {
+                VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                ici.imageType = VK_IMAGE_TYPE_2D;
+                ici.format = fmt;
+                ici.extent = {kWidth, kHeight, 1};
+                ici.mipLevels = 1;
+                ici.arrayLayers = 1;
+                ici.samples = VK_SAMPLE_COUNT_1_BIT;
+                ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ici.usage = usage;
+                CHECK(pCreateImg11(dev11, &ici, nullptr, &img.image) == VK_SUCCESS);
+                VkMemoryRequirements req{};
+                pGetImgReq11(dev11, img.image, &req);
+                VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai.allocationSize = req.size;
+                ai.memoryTypeIndex = findMemType(memProps, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                CHECK(pAllocMem11(dev11, &ai, nullptr, &img.memory) == VK_SUCCESS);
+                CHECK(pBindImg11(dev11, img.image, img.memory, 0) == VK_SUCCESS);
+                VkImageViewCreateInfo iv{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                iv.image = img.image;
+                iv.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                iv.format = fmt;
+                iv.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                CHECK(pCreateView11(dev11, &iv, nullptr, &img.view) == VK_SUCCESS);
+            };
+
+            GpuImage h11{}, d11{}, m11{}, o11{};
+            makeImg11(VK_FORMAT_R16G16B16A16_SFLOAT, srcUsage, h11);
+            makeImg11(VK_FORMAT_R32_SFLOAT, srcUsage, d11);
+            makeImg11(VK_FORMAT_R32_SFLOAT, srcUsage, m11);
+            makeImg11(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, o11);
+            GpuBuffer uh11{}, ud11{}, um11{}, rd11{};
+            makeBuf11(rgbaBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, uh11);
+            makeBuf11(f32Bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, ud11);
+            makeBuf11(f32Bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, um11);
+            makeBuf11(rgbaBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, rd11);
+            std::memcpy(uh11.mapped, hudlessA.data(), rgbaBytes);
+            std::memcpy(ud11.mapped, depthA.data(), f32Bytes);
+            std::memcpy(um11.mapped, mask.data(), f32Bytes);
+
+            VkCommandBufferBeginInfo bi11{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            pBeginCmd11(cmd11, &bi11);
+            auto push11 = [&](GpuImage& img, GpuBuffer& buf) {
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = img.image;
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                pBarrier11(cmd11, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {kWidth, kHeight, 1};
+                pCopyB2I11(cmd11, buf.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+                b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                pBarrier11(cmd11, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            };
+            push11(h11, uh11);
+            push11(d11, ud11);
+            push11(m11, um11);
+            VkImageMemoryBarrier ob11{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ob11.srcQueueFamilyIndex = ob11.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ob11.image = o11.image;
+            ob11.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ob11.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ob11.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ob11.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pBarrier11(cmd11, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ob11);
+
+            VulkanWarpViews v11{};
+            v11.hudless = h11.view;
+            v11.depth = d11.view;
+            v11.noWarpMask = m11.view;
+            v11.output = o11.view;
+            WarpDispatchConfig cfg11{kWidth, kHeight, kWidth, kHeight, 42, camA, camB, {}};
+            cfg11.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            cfg11.options.hasNoWarpMask = true;
+            WarpFrameToken tok11{};
+            CHECK(warp11.record(cmd11, planFrameWarp(cfg11), v11, &tok11) && tok11.valid && tok11.isScatter);
+
+            ob11.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ob11.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ob11.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ob11.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            pBarrier11(cmd11, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ob11);
+            VkBufferImageCopy r11{};
+            r11.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r11.imageExtent = {kWidth, kHeight, 1};
+            pCopyI2B11(cmd11, o11.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rd11.buffer, 1, &r11);
+            pEndCmd11(cmd11);
+            VkSubmitInfo si11{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si11.commandBufferCount = 1;
+            si11.pCommandBuffers = &cmd11;
+            CHECK(pSubmit11(q11, 1, &si11, VK_NULL_HANDLE) == VK_SUCCESS);
+            CHECK(pWaitIdle11(q11) == VK_SUCCESS);
+            warp11.retireFrame(tok11);
+
+            std::vector<uint16_t> out11(static_cast<size_t>(kWidth) * kHeight * 4);
+            std::memcpy(out11.data(), rd11.mapped, rgbaBytes);
+            const double maeInt11 = computeMae(out11, hudlessB, 100, 900, 80, 500);
+            const double maskErr11 = computeMae(out11, hudlessA, 970, 1190, 510, 690);
+            std::cout << "[Test 13] Vulkan 1.1 no-int64 device render: usingScatter32="
+                      << (warp11.usingScatter32() ? "YES" : "NO")
+                      << " interior MAE=" << maeInt11 << " maskDelta=" << maskErr11 << "\n";
+            CHECK(maeInt11 < 2.5);
+            CHECK(maskErr11 == 0.0);
+
             warp11.shutdown();
-            auto pDestroyDev11 = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(dev11, "vkDestroyDevice"));
+            auto killImg11 = [&](GpuImage& img) {
+                if (img.view) pDestroyView11(dev11, img.view, nullptr);
+                if (img.image) pDestroyImg11(dev11, img.image, nullptr);
+                if (img.memory) pFreeMem11(dev11, img.memory, nullptr);
+            };
+            auto killBuf11 = [&](GpuBuffer& b) {
+                if (b.mapped) pUnmap11(dev11, b.memory);
+                if (b.buffer) pDestroyBuf11(dev11, b.buffer, nullptr);
+                if (b.memory) pFreeMem11(dev11, b.memory, nullptr);
+            };
+            killImg11(h11); killImg11(d11); killImg11(m11); killImg11(o11);
+            killBuf11(uh11); killBuf11(ud11); killBuf11(um11); killBuf11(rd11);
+            pDestroyPool11(dev11, pool11, nullptr);
             if (pDestroyDev11) pDestroyDev11(dev11, nullptr);
         }
     }

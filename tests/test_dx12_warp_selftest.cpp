@@ -650,15 +650,16 @@ int main(int argc, char** argv)
         if (dll) {
             auto fnVer = reinterpret_cast<decltype(&OpenReflex_Latewarp_GetVersion)>(GetProcAddress(dll, "OpenReflex_Latewarp_GetVersion"));
             auto fnCreate = reinterpret_cast<decltype(&OpenReflex_Latewarp_Create)>(GetProcAddress(dll, "OpenReflex_Latewarp_Create"));
-            auto fnEval = reinterpret_cast<decltype(&OpenReflex_Latewarp_Evaluate)>(GetProcAddress(dll, "OpenReflex_Latewarp_Evaluate"));
+            // ABI v2: tokenless legacy Evaluate() export MUST be absent so callers cannot leak ring slots.
+            CHECK(GetProcAddress(dll, "OpenReflex_Latewarp_Evaluate") == nullptr);
             auto fnEvalFenced = reinterpret_cast<decltype(&OpenReflex_Latewarp_EvaluateFenced)>(GetProcAddress(dll, "OpenReflex_Latewarp_EvaluateFenced"));
             auto fnRetire = reinterpret_cast<decltype(&OpenReflex_Latewarp_Retire)>(GetProcAddress(dll, "OpenReflex_Latewarp_Retire"));
             auto fnDiscard = reinterpret_cast<decltype(&OpenReflex_Latewarp_Discard)>(GetProcAddress(dll, "OpenReflex_Latewarp_Discard"));
             auto fnDestroy = reinterpret_cast<decltype(&OpenReflex_Latewarp_Destroy)>(GetProcAddress(dll, "OpenReflex_Latewarp_Destroy"));
             auto fnErr = reinterpret_cast<decltype(&OpenReflex_Latewarp_GetLastError)>(GetProcAddress(dll, "OpenReflex_Latewarp_GetLastError"));
-            CHECK(fnVer && fnCreate && fnEval && fnEvalFenced && fnRetire && fnDiscard && fnDestroy && fnErr);
-            if (fnVer && fnCreate && fnEval && fnEvalFenced && fnRetire && fnDiscard && fnDestroy && fnErr) {
-                CHECK(fnVer() == OPEN_REFLEX_PROVIDER_ABI_VERSION);
+            CHECK(fnVer && fnCreate && fnEvalFenced && fnRetire && fnDiscard && fnDestroy && fnErr);
+            if (fnVer && fnCreate && fnEvalFenced && fnRetire && fnDiscard && fnDestroy && fnErr) {
+                CHECK(fnVer() == OPEN_REFLEX_PROVIDER_ABI_VERSION && fnVer() == 2u);
                 // Bugbot Medium: Create() failure must preserve diagnostic error via GetLastError(nullptr).
                 {
                     OpenReflexLatewarpCreateDesc badCd{device.Get(), 0, kHeight};
@@ -723,26 +724,30 @@ int main(int argc, char** argv)
                     CHECK(maskErr == 0.0);
 
                     // Finding 7 invariant: provider must reject warped eval with incomplete/missing matrices.
+                    OpenReflexLatewarpToken rejTok{};
                     OpenReflexLatewarpEvalDesc bad = ed;
                     bad.matrixBuffer = nullptr;
                     bad.targetWorldToView = nullptr;
                     bad.targetViewToClip = nullptr;
                     bad.renderedWorldToView = nullptr;
                     bad.renderedViewToClip = nullptr;
-                    CHECK(fnEval(h, cmd.Get(), &bad) == -4);
+                    CHECK(fnEvalFenced(h, cmd.Get(), &bad, &rejTok) == -4 && !rejTok.valid);
                     OpenReflexLatewarpEvalDesc partial = ed;
                     partial.matrixBuffer = nullptr;
                     partial.renderedViewToClip = nullptr;
-                    CHECK(fnEval(h, cmd.Get(), &partial) == -4);
+                    CHECK(fnEvalFenced(h, cmd.Get(), &partial, &rejTok) == -4 && !rejTok.valid);
 
-                    // Critical finding 1 invariant: v1 Evaluate MUST refuse ring wrap (-6) without GPU completion.
+                    // ABI v2 invariants:
+                    //  - Null outToken MUST return -1 without consuming a ring slot.
+                    //  - 9th live call MUST return -6 until a slot is discarded or retired.
                     OpenReflexLatewarpToken ptoks[Dx12FrameWarp::ringSize()] = {};
                     CHECK(SUCCEEDED(alloc->Reset()));
                     CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+                    CHECK(fnEvalFenced(h, cmd.Get(), &ed, nullptr) == -1);
                     for (uint32_t i = 0; i < Dx12FrameWarp::ringSize(); ++i) {
                         CHECK(fnEvalFenced(h, cmd.Get(), &ed, &ptoks[i]) == 0 && ptoks[i].valid);
                     }
-                    CHECK(fnEval(h, cmd.Get(), &ed) == -6);
+                    CHECK(fnEvalFenced(h, cmd.Get(), &ed, &rejTok) == -6 && !rejTok.valid);
                     fnDiscard(h, &ptoks[0]);
                     OpenReflexLatewarpToken extra{};
                     CHECK(fnEvalFenced(h, cmd.Get(), &ed, &extra) == 0 && extra.valid);

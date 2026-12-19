@@ -118,6 +118,10 @@ ORFX_API int32_t OpenReflex_Latewarp_EvaluateFenced(OpenReflexLatewarpHandle han
     if (!handle || !cmdList || !desc) {
         return -1;
     }
+    if (!outToken) {
+        handle->lastError = "outToken is required; call Retire() or Discard() on the returned token";
+        return -1;
+    }
     if (desc->structSize != sizeof(OpenReflexLatewarpEvalDesc)) {
         handle->lastError = "OpenReflexLatewarpEvalDesc structSize mismatch";
         return -2;
@@ -203,18 +207,9 @@ ORFX_API int32_t OpenReflex_Latewarp_EvaluateFenced(OpenReflexLatewarpHandle han
         handle->lastError = handle->backend.lastError();
         return -5;
     }
-    if (outToken) {
-        *outToken = toAbiToken(token);
-    }
+    *outToken = toAbiToken(token);
     handle->lastError.clear();
     return 0;
-}
-
-ORFX_API int32_t OpenReflex_Latewarp_Evaluate(OpenReflexLatewarpHandle handle,
-                                              ID3D12GraphicsCommandList* cmdList,
-                                              const OpenReflexLatewarpEvalDesc* desc)
-{
-    return OpenReflex_Latewarp_EvaluateFenced(handle, cmdList, desc, nullptr);
 }
 
 ORFX_API void OpenReflex_Latewarp_Retire(OpenReflexLatewarpHandle handle,

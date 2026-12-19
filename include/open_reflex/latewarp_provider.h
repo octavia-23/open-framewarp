@@ -22,7 +22,7 @@ extern "C" {
 // Mirrors the exact runtime contract documented for Latewarp injectors
 // (reflex2warp, reflex2-framewarp-reshade, OptiScaler, reflex2-warp-lab).
 
-#define OPEN_REFLEX_PROVIDER_ABI_VERSION 1u
+#define OPEN_REFLEX_PROVIDER_ABI_VERSION 2u
 
 typedef struct OpenReflexLatewarpHandle_T* OpenReflexLatewarpHandle;
 
@@ -87,13 +87,11 @@ ORFX_API uint32_t OpenReflex_Latewarp_GetVersion(void);
 ORFX_API int32_t OpenReflex_Latewarp_Create(const OpenReflexLatewarpCreateDesc* desc,
                                             OpenReflexLatewarpHandle* outHandle);
 
-// Records one evaluation. Returns -6 if all ring slots are still in use (never overwrites live GPU state).
-ORFX_API int32_t OpenReflex_Latewarp_Evaluate(OpenReflexLatewarpHandle handle,
-                                              ID3D12GraphicsCommandList* cmdList,
-                                              const OpenReflexLatewarpEvalDesc* desc);
-
-// Fenced evaluation: returns an explicit ownership token to pass to Retire() (after GPU completion)
-// or Discard() (if the command list is dropped before submission). Returns -6 if all ring slots are in use.
+// Fenced evaluation (mandatory in ABI v2; the tokenless legacy Evaluate() export was removed
+// because callers could never retire or discard its ring slot).
+// `outToken` MUST be non-null (returns -1 without consuming a slot if NULL).
+// Pass the returned token to Retire() after GPU completion, or Discard() if dropped unsubmitted.
+// Returns -6 if all ring slots are still in use.
 ORFX_API int32_t OpenReflex_Latewarp_EvaluateFenced(OpenReflexLatewarpHandle handle,
                                                     ID3D12GraphicsCommandList* cmdList,
                                                     const OpenReflexLatewarpEvalDesc* desc,

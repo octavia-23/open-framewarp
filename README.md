@@ -55,7 +55,7 @@ CMake prints an explicit configuration summary showing which backends are `ON` /
 
 ## Submission & Lifetime Contract
 
-- **Fenced slot ring (`8` slots):** `record()` returns a `WarpFrameToken` and refuses to overwrite any live slot (returning `false` on the 9th unretired call). Call `retireFrame(token)` only after GPU execution finishes, or `discardFrame(token)` if a recorded command list/buffer is dropped before submission.
+- **Fenced slot ring (`8` slots, Provider ABI v2):** `record()` returns a `WarpFrameToken` and refuses to overwrite any live slot (returning `false` on the 9th unretired call). In `open_latewarp_provider.dll` (ABI v2), the tokenless legacy `Evaluate()` export was removed — callers must use `OpenReflex_Latewarp_EvaluateFenced()` with a non-null `outToken`, then call `OpenReflex_Latewarp_Retire()` (after GPU completion) or `OpenReflex_Latewarp_Discard()` (if dropped unsubmitted).
 - **Per-token late-latch:** `updateLateLatchMatrices(token, matrices)` targets that exact recording's slot and rejects invalid or retired tokens.
 - **Discarded clears:** if an unsubmitted recording carried a scatter buffer clear (`token.clearedScatter`), `discardFrame(token)` forces the next `ScatterResolve` to re-clear automatically. Callers that discard a clear must also discard or re-record any later unsubmitted scatter frames.
 - **HDR `BackbufferDelta`:** set `WarpOptions::hdrOutput = true` to preserve extended-range values (`> 1.0`, clamped only at `0.0`); leave `false` for SDR `[0, 1]` clamping.
