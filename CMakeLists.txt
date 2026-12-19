@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(OPEN_REFLEX_BUILD_TESTS "Build open-reflex unit and invariant tests" ON)
 option(OPEN_REFLEX_BUILD_VULKAN "Build Vulkan runtime backend and GPU selftest" ON)
 option(OPEN_REFLEX_BUILD_DX12 "Build D3D12 runtime backend, provider DLL, and GPU selftest" ON)
+option(OPEN_REFLEX_BUILD_OVERLAY "Build optional zero-injection pure-rotation WGC overlay (Windows)" OFF)
 set(OPEN_REFLEX_VULKAN_INCLUDE_DIR "" CACHE PATH "Path to Vulkan headers (contains vulkan/vulkan.h)")
 set(OPEN_REFLEX_GLSLC "" CACHE FILEPATH "Path to glslc shader compiler")
 set(OPEN_REFLEX_DXC "" CACHE FILEPATH "Path to dxc HLSL shader compiler")
@@ -176,6 +177,46 @@ if(OPEN_REFLEX_BUILD_TESTS)
     endif()
 endif()
 
+if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
+    set(OVERLAY_DXIL_DIR "${CMAKE_CURRENT_BINARY_DIR}/overlay_dxil")
+    file(MAKE_DIRECTORY "${OVERLAY_DXIL_DIR}")
+    set(ROT_DXIL "${OVERLAY_DXIL_DIR}/rot_warp.dxil")
+    set(ROT_HDR "${OVERLAY_DXIL_DIR}/rot_warp_dxil.h")
+    add_custom_command(
+        OUTPUT "${ROT_DXIL}"
+        COMMAND "${OPEN_REFLEX_DXC}" -T cs_6_0 -E main -O3 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp.hlsl" -Fo "${ROT_DXIL}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp.hlsl"
+        COMMENT "Compiling rot_warp.hlsl (cs_6_0)..."
+    )
+    add_custom_command(
+        OUTPUT "${ROT_HDR}"
+        COMMAND "${CMAKE_COMMAND}"
+            -DINPUT_FILE="${ROT_DXIL}"
+            -DOUTPUT_FILE="${ROT_HDR}"
+            -DSYMBOL_NAME="g_rot_warp_dxil"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        DEPENDS "${ROT_DXIL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        COMMENT "Embedding rot_warp.dxil..."
+    )
+    add_custom_target(open_framewarp_overlay_dxil DEPENDS "${ROT_HDR}")
+    add_executable(open-framewarp-overlay
+        apps/rot_overlay/main.cpp
+        apps/rot_overlay/mouse_input.cpp
+        apps/rot_overlay/capture.cpp
+        apps/rot_overlay/overlay_dx12.cpp
+    )
+    add_dependencies(open-framewarp-overlay open_framewarp_overlay_dxil)
+    target_include_directories(open-framewarp-overlay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay
+        ${OVERLAY_DXIL_DIR}
+    )
+    target_compile_definitions(open-framewarp-overlay PRIVATE NOMINMAX)
+    target_link_libraries(open-framewarp-overlay PRIVATE d3d12 d3d11 dxgi windowsapp)
+    if(MSVC)
+        target_compile_options(open-framewarp-overlay PRIVATE /W4 /EHsc)
+    endif()
+endif()
+
 message(STATUS "=== Open Reflex Configuration Summary ===")
 message(STATUS "  Core library & CPU tests : ON")
 if(TARGET open_reflex_vulkan)
@@ -191,6 +232,11 @@ if(TARGET open_reflex_dx12)
     message(STATUS "  DX12 backend & provider  : ON (library + DXIL + open_latewarp_provider.dll)")
 else()
     message(STATUS "  DX12 backend & provider  : OFF (Windows only; set -DOPEN_REFLEX_DXC=...)")
+endif()
+if(TARGET open-framewarp-overlay)
+    message(STATUS "  Pure-rotation overlay    : ON (open-framewarp-overlay.exe)")
+else()
+    message(STATUS "  Pure-rotation overlay    : OFF (set -DOPEN_REFLEX_BUILD_OVERLAY=ON)")
 endif()
 if(TARGET bench_vs_ngx)
     message(STATUS "  bench_vs_ngx (optional)  : ENABLED (EXCLUDE_FROM_ALL)")

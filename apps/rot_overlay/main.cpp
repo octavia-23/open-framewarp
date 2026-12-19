@@ -1,0 +1,455 @@
+#include "capture.hpp"
+#include "mouse_input.hpp"
+#include "overlay_dx12.hpp"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winrt/base.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace rot_overlay;
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+bool containsCaseInsensitive(const std::wstring& hay, const std::wstring& needle)
+{
+    if (needle.empty()) return false;
+    auto lower = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c; };
+    std::wstring h = hay, n = needle;
+    std::transform(h.begin(), h.end(), h.begin(), lower);
+    std::transform(n.begin(), n.end(), n.begin(), lower);
+    return h.find(n) != std::wstring::npos;
+}
+
+std::wstring utf8ToWide(const char* s)
+{
+    if (!s || !*s) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+    if (n <= 1) return {};
+    std::wstring out(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out.data(), n);
+    return out;
+}
+
+bool isCursorVisible()
+{
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) {
+        return false;
+    }
+    return (ci.flags & CURSOR_SHOWING) != 0;
+}
+
+bool keyJustPressed(int vk, bool& prev)
+{
+    const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const bool edge = down && !prev;
+    prev = down;
+    return edge;
+}
+
+int runSelftest(bool lowPower)
+{
+    int passed = 0;
+    int failed = 0;
+    auto check = [&](bool ok, const char* name) {
+        if (ok) {
+            ++passed;
+        } else {
+            ++failed;
+            std::cerr << "FAIL: " << name << "\n";
+        }
+    };
+
+    // 1. CPU mouse ring tests (leaky decay + delay-locked delta).
+    {
+        MouseTracker mt;
+        mt.setDegPerCount(0.1);
+        mt.setDecayMs(40.0);
+        mt.setDelayLocked(false);
+        mt.injectSample(1.000, 30, -20); // +3 deg yaw, +2 deg pitch
+        const AngleDelta d0 = mt.sampleWarpDelta(1.000);
+        check(std::fabs(d0.yawRad * 180.0 / kPi - 3.0) < 1e-4, "leaky yaw initial = +3 deg");
+        check(std::fabs(d0.pitchRad * 180.0 / kPi - 2.0) < 1e-4, "leaky pitch initial = +2 deg");
+        const AngleDelta d1 = mt.sampleWarpDelta(1.200); // 5 time constants later -> near 0
+        check(std::fabs(d1.yawRad) < std::fabs(d0.yawRad) * 0.02, "leaky yaw decays smoothly toward 0");
+
+        mt.setDelayLocked(true);
+        mt.setDelayMs(30.0);
+        mt.injectSample(2.000, 0, 0);
+        mt.injectSample(2.020, 40, 0); // +4 deg at t=2.020 (within 30 ms of 2.040)
+        mt.injectSample(2.040, 10, 0); // +1 deg at t=2.040
+        const AngleDelta dl = mt.sampleWarpDelta(2.040); // now-30ms = 2.010 -> past sample is t=2.000
+        check(std::fabs(dl.yawRad * 180.0 / kPi - 5.0) < 1e-4, "delay-locked ring = +5 deg");
+    }
+
+    // 2. GPU homography tests at 1920x1080.
+    RotOverlayDx12 dx;
+    if (!dx.init(nullptr, 0, 0, lowPower)) {
+        std::cerr << "FAIL: DX12 init: " << dx.lastError() << "\n";
+        return 1;
+    }
+    std::wcout << L"=== Open Framewarp Pure-Rotation Overlay Selftest (1920x1080) ===\n";
+    std::wcout << L"GPU: " << dx.adapterName() << L"\n";
+
+    const uint32_t W = 1920, H = 1080;
+    const size_t pxCount = static_cast<size_t>(W) * H;
+    std::vector<uint8_t> src(pxCount * 4, 0), out(pxCount * 4, 0);
+    // Paint dark background + sharp white vertical bar at exact +3 deg yaw + red horizontal bar at -2 deg pitch
+    // + green center crosshair + blue bottom HUD strip.
+    const double fovYDeg = 70.0;
+    const double tanY = std::tan(fovYDeg * 0.5 * kPi / 180.0);
+    const double tanX = tanY * (static_cast<double>(W) / static_cast<double>(H));
+    const int barX = static_cast<int>(std::lround(((std::tan(3.0 * kPi / 180.0) / tanX) * 0.5 + 0.5) * W - 0.5));
+    const int barY = static_cast<int>(std::lround((0.5 - (std::tan(-2.0 * kPi / 180.0) / tanY) * 0.5) * H - 0.5));
+
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+            src[i + 3] = 255;
+            if (std::abs(static_cast<int>(x) - barX) <= 2) {
+                src[i + 0] = 255; src[i + 1] = 255; src[i + 2] = 255; // white vertical bar
+            }
+            if (std::abs(static_cast<int>(y) - barY) <= 2) {
+                src[i + 0] = 0; src[i + 1] = 0; src[i + 2] = 255; // red horizontal bar (BGRA)
+            }
+            if (std::abs(static_cast<int>(x) - static_cast<int>(W / 2)) <= 4 &&
+                std::abs(static_cast<int>(y) - static_cast<int>(H / 2)) <= 4) {
+                src[i + 0] = 0; src[i + 1] = 255; src[i + 2] = 0; // green crosshair
+            }
+            if (y >= H - 32) {
+                src[i + 0] = 255; src[i + 1] = 80; src[i + 2] = 0; // blue bottom HUD
+            }
+        }
+    }
+
+    OverlaySettings cfg{};
+    cfg.fovYDeg = fovYDeg;
+    cfg.overscan = 1.0;
+    cfg.crosshairRadiusPx = 0.0;
+    cfg.hudBottomPx = 0;
+    cfg.clampBorder = false;
+
+    // 2.1 Passthrough exactness.
+    check(dx.runOffscreenTest(W, H, src.data(), {}, cfg, true, out.data()), "passthrough run");
+    double passErr = 0.0;
+    for (size_t i = 0; i < src.size(); ++i) passErr += std::abs(static_cast<int>(src[i]) - static_cast<int>(out[i]));
+    passErr /= static_cast<double>(src.size());
+    std::cout << "[Test 1] Passthrough MAE: " << passErr << "\n";
+    check(passErr == 0.0, "passthrough MAE == 0");
+
+    // 2.2 Pure yaw (+3 deg) must pull the white bar straight to center (x = W/2 - 0.5 pixel center).
+    double yawMs = 0.0;
+    const AngleDelta dYaw{3.0 * kPi / 180.0, 0.0};
+    check(dx.runOffscreenTest(W, H, src.data(), dYaw, cfg, false, out.data(), &yawMs), "yaw warp run");
+    double sumX = 0.0, sumWX = 0.0;
+    for (uint32_t x = W / 2 - 40; x <= W / 2 + 40; ++x) {
+        const size_t i = (static_cast<size_t>(200) * W + x) * 4;
+        const double v = static_cast<double>(out[i + 0] + out[i + 1] + out[i + 2]);
+        if (v > 32.0) { sumX += (static_cast<double>(x) + 0.5) * v; sumWX += v; }
+    }
+    const double centX = (sumWX > 0.0) ? (sumX / sumWX) : -1.0;
+    std::cout << "[Test 2] +3 deg yaw bar centroid x=" << centX << " (expected " << (W * 0.5)
+              << ") | 1080p GPU: " << yawMs << " ms\n";
+    check(std::fabs(centX - W * 0.5) <= 1.0, "yaw +3 deg lands at screen center");
+
+    // 2.3 Pure pitch (-2 deg) must pull the red bar straight to center (y = H/2).
+    const AngleDelta dPitch{0.0, -2.0 * kPi / 180.0};
+    check(dx.runOffscreenTest(W, H, src.data(), dPitch, cfg, false, out.data()), "pitch warp run");
+    double sumY = 0.0, sumWY = 0.0;
+    for (uint32_t y = H / 2 - 40; y <= H / 2 + 40; ++y) {
+        const size_t i = (static_cast<size_t>(y) * W + 200) * 4;
+        const double v = static_cast<double>(out[i + 2]);
+        if (v > 16.0) { sumY += (static_cast<double>(y) + 0.5) * v; sumWY += v; }
+    }
+    const double centY = (sumWY > 0.0) ? (sumY / sumWY) : -1.0;
+    std::cout << "[Test 3] -2 deg pitch bar centroid y=" << centY << " (expected " << (H * 0.5) << ")\n";
+    check(std::fabs(centY - H * 0.5) <= 1.0, "pitch -2 deg lands at screen center");
+
+    // 2.4 Static crosshair + bottom HUD lock under large +5 deg yaw.
+    cfg.crosshairRadiusPx = 12.0;
+    cfg.hudBottomPx = 32;
+    const AngleDelta dBig{5.0 * kPi / 180.0, 0.0};
+    check(dx.runOffscreenTest(W, H, src.data(), dBig, cfg, false, out.data()), "mask warp run");
+    const size_t ci = (static_cast<size_t>(H / 2) * W + (W / 2)) * 4;
+    const size_t hi = (static_cast<size_t>(H - 8) * W + 400) * 4;
+    const bool crossLocked = (out[ci + 0] == 0 && out[ci + 1] == 255 && out[ci + 2] == 0);
+    const bool hudLocked = (out[hi + 0] == 255 && out[hi + 1] == 80 && out[hi + 2] == 0);
+    std::cout << "[Test 4] Static crosshair lock=" << (crossLocked ? "OK" : "FAIL")
+              << " | bottom HUD lock=" << (hudLocked ? "OK" : "FAIL") << "\n";
+    check(crossLocked, "crosshair stays locked under +5 deg yaw");
+    check(hudLocked, "bottom HUD strip stays locked under +5 deg yaw");
+
+    // 2.5 Border fill check: clampBorder=false must produce black on exposed left/right edge under +5 deg yaw.
+    const size_t ei = (static_cast<size_t>(200) * W + (W - 2)) * 4;
+    check(out[ei + 0] == 0 && out[ei + 1] == 0 && out[ei + 2] == 0, "exposed border is black when clampBorder=false");
+
+    std::cout << "\nrot_overlay selftest: " << passed << " passed, " << failed << " failed.\n";
+    return failed == 0 ? 0 : 1;
+}
+
+LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void printHelp()
+{
+    std::cout << "open-framewarp-overlay — Zero-injection pure-rotation Frame Warp overlay\n\n"
+              << "Usage:\n"
+              << "  open-framewarp-overlay --list-windows\n"
+              << "  open-framewarp-overlay --window <title-substr> [options]\n"
+              << "  open-framewarp-overlay --selftest [--igpu]\n"
+              << "  open-framewarp-overlay --smoke [seconds] [--window <title-substr>]\n\n"
+              << "Options:\n"
+              << "  --fov <deg>          Vertical FOV (default 70)\n"
+              << "  --sens <deg/count>   Degrees per raw mouse count (default 0.022)\n"
+              << "  --overscan <factor>  Zoom overscan >= 1.0 to hide edges (default 1.02)\n"
+              << "  --crosshair <px>     Center crosshair lock radius (default 12, 0=off)\n"
+              << "  --hud-bottom <px>    Lock bottom N pixels (default 0)\n"
+              << "  --delay-ms <ms>      Delay-locked ring window in ms (default 33)\n"
+              << "  --decay-ms <ms>      Leaky high-pass decay tau in ms (default 45)\n"
+              << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
+              << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
+              << "  --invert-y           Invert vertical pitch\n"
+              << "  --igpu               Prefer low-power/integrated GPU\n\n"
+              << "Hotkeys:\n"
+              << "  F8 toggle warp | F9 toggle crosshair lock | F10 leaky <-> delay-locked\n"
+              << "  [ / ] FOV -/+ 5 deg | - / = decay or delay -/+ 5 ms | Ctrl+Shift+Q quit\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv)
+{
+    winrt::init_apartment(winrt::apartment_type::multi_threaded);
+
+    bool listWindows = false;
+    bool selftest = false;
+    bool smoke = false;
+    double smokeSec = 3.0;
+    bool lowPower = false;
+    std::wstring targetSubstr;
+    OverlaySettings cfg{};
+    double sensDeg = 0.022;
+    double delayMs = 33.0;
+    double decayMs = 45.0;
+    bool delayLocked = false;
+    bool invertY = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--help" || a == "-h") { printHelp(); return 0; }
+        else if (a == "--list-windows") listWindows = true;
+        else if (a == "--selftest") selftest = true;
+        else if (a == "--smoke") {
+            smoke = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') smokeSec = std::max(0.5, std::atof(argv[++i]));
+        }
+        else if (a == "--window" && i + 1 < argc) targetSubstr = utf8ToWide(argv[++i]);
+        else if (a == "--fov" && i + 1 < argc) cfg.fovYDeg = std::clamp(std::atof(argv[++i]), 20.0, 140.0);
+        else if (a == "--sens" && i + 1 < argc) sensDeg = std::max(0.0001, std::atof(argv[++i]));
+        else if (a == "--overscan" && i + 1 < argc) cfg.overscan = std::clamp(std::atof(argv[++i]), 1.0, 1.25);
+        else if (a == "--crosshair" && i + 1 < argc) cfg.crosshairRadiusPx = std::max(0.0, std::atof(argv[++i]));
+        else if (a == "--hud-bottom" && i + 1 < argc) cfg.hudBottomPx = static_cast<uint32_t>(std::max(0, std::atoi(argv[++i])));
+        else if (a == "--delay-ms" && i + 1 < argc) delayMs = std::clamp(std::atof(argv[++i]), 0.0, 250.0);
+        else if (a == "--decay-ms" && i + 1 < argc) decayMs = std::clamp(std::atof(argv[++i]), 5.0, 500.0);
+        else if (a == "--delay-locked") delayLocked = true;
+        else if (a == "--black-borders") cfg.clampBorder = false;
+        else if (a == "--invert-y") invertY = true;
+        else if (a == "--igpu") lowPower = true;
+    }
+
+    if (selftest) {
+        return runSelftest(lowPower);
+    }
+
+    const auto windows = listCapturableWindows();
+    if (listWindows) {
+        std::cout << "Capturable windows (" << windows.size() << "):\n";
+        for (const auto& w : windows) {
+            std::wcout << L"  [" << w.width << L"x" << w.height << L"] " << w.title << L"\n";
+        }
+        return 0;
+    }
+
+    HWND targetHwnd = nullptr;
+    std::wstring targetTitle;
+    if (!targetSubstr.empty()) {
+        for (const auto& w : windows) {
+            if (containsCaseInsensitive(w.title, targetSubstr)) {
+                targetHwnd = w.hwnd;
+                targetTitle = w.title;
+                break;
+            }
+        }
+        if (!targetHwnd) {
+            std::wcerr << L"No capturable window matched: " << targetSubstr << L"\n";
+            return 1;
+        }
+    } else if (smoke && !windows.empty()) {
+        targetHwnd = windows.front().hwnd;
+        targetTitle = windows.front().title;
+    } else {
+        printHelp();
+        return 1;
+    }
+
+    RECT wr{};
+    GetWindowRect(targetHwnd, &wr);
+    const int initW = std::max<int>(64, wr.right - wr.left);
+    const int initH = std::max<int>(64, wr.bottom - wr.top);
+
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = overlayWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"OpenFramewarpOverlayWindow";
+    RegisterClassW(&wc);
+
+    const DWORD exStyle = WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    HWND overlayHwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"Open Framewarp Overlay",
+                                       WS_POPUP | WS_VISIBLE, wr.left, wr.top, initW, initH,
+                                       nullptr, nullptr, wc.hInstance, nullptr);
+    if (!overlayHwnd) {
+        std::cerr << "CreateWindowExW failed\n";
+        return 1;
+    }
+    SetLayeredWindowAttributes(overlayHwnd, 0, 255, LWA_ALPHA);
+    // Exclude our own overlay from WGC capture so there is zero self-capture feedback loop.
+    if (!SetWindowDisplayAffinity(overlayHwnd, WDA_EXCLUDEFROMCAPTURE)) {
+        std::cerr << "Warning: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (" << GetLastError() << ")\n";
+    }
+
+    RotOverlayDx12 dx;
+    if (!dx.init(overlayHwnd, static_cast<uint32_t>(initW), static_cast<uint32_t>(initH), lowPower)) {
+        std::cerr << "DX12 init failed: " << dx.lastError() << "\n";
+        DestroyWindow(overlayHwnd);
+        return 1;
+    }
+
+    WgcCapture capture;
+    if (!capture.start(targetHwnd, dx.device(), dx.adapterLuid())) {
+        std::cerr << "WGC capture failed: " << capture.lastError() << "\n";
+        DestroyWindow(overlayHwnd);
+        return 1;
+    }
+
+    MouseTracker mouse;
+    mouse.setDegPerCount(sensDeg);
+    mouse.setDelayMs(delayMs);
+    mouse.setDecayMs(decayMs);
+    mouse.setDelayLocked(delayLocked);
+    mouse.setInvertY(invertY);
+    mouse.start();
+
+    std::wcout << L"Overlay active on: " << targetTitle << L" (" << initW << L"x" << initH << L")\n";
+    std::wcout << L"GPU: " << dx.adapterName() << L" | Mode: " << (delayLocked ? L"delay-locked" : L"leaky")
+               << L" | FOV: " << cfg.fovYDeg << L" | Ctrl+Shift+Q to quit\n";
+
+    bool pF8 = false, pF9 = false, pF10 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
+    const double tStart = MouseTracker::nowSeconds();
+    double lastStatus = tStart;
+    uint64_t presented = 0;
+    const double savedCross = (cfg.crosshairRadiusPx > 0.0) ? cfg.crosshairRadiusPx : 12.0;
+
+    MSG msg{};
+    bool running = true;
+    while (running) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) running = false;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (!IsWindow(targetHwnd)) break;
+
+        if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+            (GetAsyncKeyState('Q') & 0x8000)) {
+            break;
+        }
+        if (keyJustPressed(VK_F8, pF8)) {
+            cfg.enabled = !cfg.enabled;
+            std::cout << "[overlay] warp " << (cfg.enabled ? "ON" : "OFF") << "\n";
+        }
+        if (keyJustPressed(VK_F9, pF9)) {
+            cfg.crosshairRadiusPx = (cfg.crosshairRadiusPx > 0.0) ? 0.0 : savedCross;
+            std::cout << "[overlay] crosshair lock " << cfg.crosshairRadiusPx << " px\n";
+        }
+        if (keyJustPressed(VK_F10, pF10)) {
+            const bool next = !mouse.delayLocked();
+            mouse.setDelayLocked(next);
+            std::cout << "[overlay] mode -> " << (next ? "delay-locked" : "leaky") << "\n";
+        }
+        if (keyJustPressed(VK_OEM_4, pLb)) { cfg.fovYDeg = std::max(20.0, cfg.fovYDeg - 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
+        if (keyJustPressed(VK_OEM_6, pRb)) { cfg.fovYDeg = std::min(140.0, cfg.fovYDeg + 5.0); std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
+        if (keyJustPressed(VK_OEM_MINUS, pMinus)) {
+            if (mouse.delayLocked()) { mouse.setDelayMs(std::max(0.0, mouse.delayMs() - 5.0)); std::cout << "[overlay] delay=" << mouse.delayMs() << " ms\n"; }
+            else { mouse.setDecayMs(std::max(5.0, mouse.decayMs() - 5.0)); std::cout << "[overlay] decay=" << mouse.decayMs() << " ms\n"; }
+        }
+        if (keyJustPressed(VK_OEM_PLUS, pPlus)) {
+            if (mouse.delayLocked()) { mouse.setDelayMs(std::min(250.0, mouse.delayMs() + 5.0)); std::cout << "[overlay] delay=" << mouse.delayMs() << " ms\n"; }
+            else { mouse.setDecayMs(std::min(500.0, mouse.decayMs() + 5.0)); std::cout << "[overlay] decay=" << mouse.decayMs() << " ms\n"; }
+        }
+
+        // Keep overlay aligned with target window.
+        RECT tr{};
+        if (GetWindowRect(targetHwnd, &tr)) {
+            const int tw = std::max<int>(64, tr.right - tr.left);
+            const int th = std::max<int>(64, tr.bottom - tr.top);
+            SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th));
+        }
+
+        ID3D12Resource* src = nullptr;
+        uint32_t sw = 0, sh = 0;
+        uint64_t capNum = 0;
+        if (capture.acquireLatestFrame(dx.queue(), &src, &sw, &sh, &capNum)) {
+            const bool menuOpen = isCursorVisible();
+            const bool passthrough = (!cfg.enabled || menuOpen);
+            const AngleDelta delta = passthrough ? AngleDelta{} : mouse.sampleWarpDelta();
+            if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough)) {
+                ++presented;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        const double now = MouseTracker::nowSeconds();
+        if (now - lastStatus >= 1.0) {
+            std::cout << "[overlay] presented=" << presented
+                      << " captured=" << capture.capturedFrames()
+                      << " mouseSamples=" << mouse.sampleCount() << "\n";
+            lastStatus = now;
+        }
+        if (smoke && (now - tStart >= smokeSec)) {
+            std::cout << "SMOKE RESULT: presented=" << presented
+                      << " captured=" << capture.capturedFrames()
+                      << " mouseSamples=" << mouse.sampleCount()
+                      << " elapsed=" << (now - tStart) << "s\n";
+            break;
+        }
+    }
+
+    mouse.stop();
+    capture.stop();
+    dx.shutdown();
+    DestroyWindow(overlayHwnd);
+    std::cout << "clean exit\n";
+    return 0;
+}

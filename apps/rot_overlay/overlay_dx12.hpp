@@ -1,0 +1,119 @@
+#pragma once
+
+#include "mouse_input.hpp"
+
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+
+namespace rot_overlay {
+
+struct OverlaySettings {
+    double fovYDeg = 70.0;
+    double overscan = 1.02;         // 1.00 = off, 1.02 = 2% zoom overscan to hide border strips
+    double crosshairRadiusPx = 12.0;// 0 = off; keeps center crosshair locked during fast flicks
+    uint32_t hudBottomPx = 0;       // optional bottom HUD lock strip in pixels
+    bool clampBorder = true;        // true = edge clamp, false = black out-of-bounds
+    bool enabled = true;
+};
+
+struct RotWarpConstants {
+    float rotRow0[4];
+    float rotRow1[4];
+    float rotRow2[4];
+    uint32_t size[2];
+    float invSize[2];
+    float tanHalfFov[2];
+    float overscan;
+    float crosshairRadius;
+    uint32_t flags;
+    uint32_t hudBottomPx;
+    float pad[2];
+};
+
+// Lightweight DirectX 12 pure-rotation compute pipeline + optional borderless topmost overlay.
+class RotOverlayDx12 {
+public:
+    RotOverlayDx12() = default;
+    ~RotOverlayDx12();
+
+    RotOverlayDx12(const RotOverlayDx12&) = delete;
+    RotOverlayDx12& operator=(const RotOverlayDx12&) = delete;
+
+    // Initializes D3D12 device, compute pipeline, and (if hwnd != nullptr) flip-model swapchain.
+    bool init(HWND hwnd, uint32_t width, uint32_t height, bool preferLowPower = false);
+    void shutdown();
+
+    bool resizeSwapchain(uint32_t width, uint32_t height);
+    void waitGpu();
+
+    // Renders one pure-rotation warp pass from `src` (in `srcState`) into the swapchain backbuffer
+    // and presents immediately (tearing-allowed when supported).
+    bool renderAndPresent(ID3D12Resource* src,
+                          D3D12_RESOURCE_STATES srcState,
+                          uint32_t srcW,
+                          uint32_t srcH,
+                          const AngleDelta& delta,
+                          const OverlaySettings& cfg,
+                          bool passthrough);
+
+    // Offscreen GPU test entrypoint used by --selftest.
+    bool runOffscreenTest(uint32_t width, uint32_t height,
+                          const uint8_t* srcBgra,
+                          const AngleDelta& delta,
+                          const OverlaySettings& cfg,
+                          bool passthrough,
+                          uint8_t* outBgra,
+                          double* outGpuMs = nullptr);
+
+    ID3D12Device* device() const { return device_.Get(); }
+    ID3D12CommandQueue* queue() const { return queue_.Get(); }
+    LUID adapterLuid() const { return adapterLuid_; }
+    const std::wstring& adapterName() const { return adapterName_; }
+    const std::string& lastError() const { return lastError_; }
+
+private:
+    bool createPipeline();
+    bool ensureWorkTexture(uint32_t w, uint32_t h);
+    RotWarpConstants buildConstants(uint32_t w, uint32_t h, const AngleDelta& delta,
+                                    const OverlaySettings& cfg, bool passthrough) const;
+
+    static constexpr uint32_t kFrames = 2;
+
+    Microsoft::WRL::ComPtr<IDXGIFactory6> factory_;
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain4> swapchain_;
+    HANDLE waitable_ = nullptr;
+    bool allowTearing_ = false;
+    LUID adapterLuid_{};
+    std::wstring adapterName_;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> backbuffers_[kFrames];
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocs_[kFrames];
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> cmd_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+    HANDLE fenceEvent_ = nullptr;
+    uint64_t fenceValue_ = 0;
+    uint64_t frameFence_[kFrames] = {};
+
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
+    uint32_t descStride_ = 0;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> cb_;
+    uint8_t* cbMapped_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> workOut_;
+    uint32_t workW_ = 0;
+    uint32_t workH_ = 0;
+
+    uint32_t scW_ = 0;
+    uint32_t scH_ = 0;
+    std::string lastError_;
+};
+
+} // namespace rot_overlay

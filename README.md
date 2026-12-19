@@ -61,6 +61,20 @@ CMake prints an explicit configuration summary showing which backends are `ON` /
 - **HDR `BackbufferDelta`:** set `WarpOptions::hdrOutput = true` to preserve extended-range values (`> 1.0`, clamped only at `0.0`); leave `false` for SDR `[0, 1]` clamping.
 - **License:** MIT (`LICENSE`). Reference repos (`refs/`) and proprietary NVIDIA DLLs (`reflex 2 dll/`) are excluded by `.gitignore` and must not be redistributed.
 
+## Optional Zero-Injection Pure-Rotation Overlay (`apps/rot_overlay/`)
+
+A standalone Windows companion app (`open-framewarp-overlay.exe`) using **Windows.Graphics.Capture** (zero-copy shared NT texture + GPU fence into D3D12), **Raw Input (`WM_INPUT`)**, and a single-pass `3×3` pure-rotation homography shader (`rot_warp.hlsl`, zero depth buffer / zero atomics). Works on any borderless DX11/DX12/Vulkan/OpenGL window with `WDA_EXCLUDEFROMCAPTURE` self-capture exclusion and `GetCursorInfo` menu auto-passthrough.
+
+```powershell
+cmake -B build -G Ninja -DOPEN_REFLEX_BUILD_OVERLAY=ON -DOPEN_REFLEX_DXC="path/to/dxc.exe"
+cmake --build build --target open-framewarp-overlay
+.\build\open-framewarp-overlay.exe --selftest
+.\build\open-framewarp-overlay.exe --list-windows
+.\build\open-framewarp-overlay.exe --window "Game Title" --fov 70 --sens 0.022
+```
+
+Hotkeys: `F8` toggle warp · `F9` crosshair lock · `F10` leaky ↔ delay-locked · `[` / `]` FOV · `-` / `=` decay/delay · `Ctrl+Shift+Q` quit.
+
 ## Reference Notes
 
 Research/design notes live in `refs/` (cloned separately, not required to build):
