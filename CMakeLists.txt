@@ -293,6 +293,42 @@ if(TARGET open-framewarp-overlay)
 else()
     message(STATUS "  Pure-rotation overlay    : OFF (set -DOPEN_REFLEX_BUILD_OVERLAY=ON)")
 endif()
+
+option(OPEN_REFLEX_BUILD_RESHADE_ADDON "Build standalone DLSS-free ReShade DX12 addon (open_framewarp.addon64)" OFF)
+set(OPEN_REFLEX_RESHADE_INCLUDE_DIR "" CACHE PATH "Path to ReShade add-on include directory (contains reshade.hpp)")
+if(WIN32 AND OPEN_REFLEX_BUILD_RESHADE_ADDON AND TARGET open_latewarp_provider)
+    set(_ORFX_RESHADE_INC "${OPEN_REFLEX_RESHADE_INCLUDE_DIR}")
+    if(NOT _ORFX_RESHADE_INC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/refs/reflex2-framewarp-reshade/deps/reshade/include/reshade.hpp")
+        set(_ORFX_RESHADE_INC "${CMAKE_CURRENT_SOURCE_DIR}/refs/reflex2-framewarp-reshade/deps/reshade/include")
+    endif()
+    if(_ORFX_RESHADE_INC AND EXISTS "${_ORFX_RESHADE_INC}/reshade.hpp")
+        add_library(open_framewarp_addon SHARED
+            apps/reshade_addon/addon_main.cpp
+            apps/rot_overlay/mouse_input.cpp
+        )
+        add_dependencies(open_framewarp_addon open_latewarp_provider)
+        target_include_directories(open_framewarp_addon PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay
+            "${_ORFX_RESHADE_INC}"
+        )
+        target_compile_definitions(open_framewarp_addon PRIVATE NOMINMAX)
+        target_link_libraries(open_framewarp_addon PRIVATE open_reflex_core d3d12 dxgi user32)
+        set_target_properties(open_framewarp_addon PROPERTIES
+            OUTPUT_NAME "open_framewarp"
+            SUFFIX ".addon64"
+            PREFIX ""
+        )
+        if(MSVC)
+            target_compile_options(open_framewarp_addon PRIVATE /W4 /EHsc)
+        endif()
+        message(STATUS "  DLSS-free ReShade addon  : ON (open_framewarp.addon64)")
+    else()
+        message(STATUS "  DLSS-free ReShade addon  : OFF (reshade.hpp not found; set -DOPEN_REFLEX_RESHADE_INCLUDE_DIR=...)")
+    endif()
+else()
+    message(STATUS "  DLSS-free ReShade addon  : OFF (set -DOPEN_REFLEX_BUILD_RESHADE_ADDON=ON)")
+endif()
 if(TARGET bench_vs_ngx)
     message(STATUS "  bench_vs_ngx (optional)  : ENABLED (EXCLUDE_FROM_ALL)")
 else()
