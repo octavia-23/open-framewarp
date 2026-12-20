@@ -372,6 +372,7 @@ void printHelp()
               << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
               << "  --auto-delay         Enable optical-flow auto delay estimation (implies delay-locked)\n"
               << "  --max-fps <N>        Overlay FPS cap (default: display Hz; 0 = uncapped)\n"
+              << "  --compute-copy       Use compute + CopyResource instead of direct RTV shader\n"
               << "  --debug-probe        Print per-probe luma/events/frame-time diagnostics\n"
               << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
               << "  --invert-y           Invert vertical pitch\n"
@@ -400,6 +401,7 @@ int main(int argc, char** argv)
     bool delayLocked = false;
     bool autoDelay = false;
     bool debugProbe = false;
+    bool preferDirectRtv = true;
     int maxFps = -1; // -1 = auto display refresh rate, 0 = uncapped
     bool invertY = false;
 
@@ -423,6 +425,7 @@ int main(int argc, char** argv)
         else if (a == "--delay-locked") delayLocked = true;
         else if (a == "--auto-delay") { autoDelay = true; delayLocked = true; }
         else if (a == "--max-fps" && i + 1 < argc) maxFps = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--compute-copy") preferDirectRtv = false;
         else if (a == "--debug-probe") debugProbe = true;
         else if (a == "--black-borders") cfg.clampBorder = false;
         else if (a == "--invert-y") invertY = true;
@@ -490,7 +493,7 @@ int main(int argc, char** argv)
     }
 
     RotOverlayDx12 dx;
-    if (!dx.init(overlayHwnd, static_cast<uint32_t>(initW), static_cast<uint32_t>(initH), lowPower)) {
+    if (!dx.init(overlayHwnd, static_cast<uint32_t>(initW), static_cast<uint32_t>(initH), lowPower, preferDirectRtv)) {
         std::cerr << "DX12 init failed: " << dx.lastError() << "\n";
         DestroyWindow(overlayHwnd);
         return 1;
@@ -534,7 +537,7 @@ int main(int argc, char** argv)
 
     std::cout << "Overlay active on: " << wideToUtf8(targetTitle) << " (" << initW << "x" << initH << ")\n";
     std::cout << "GPU: " << wideToUtf8(dx.adapterName())
-              << " | directUAV=" << (dx.directBackbufferUav() ? "Y" : "N")
+              << " | directRTV=" << (dx.directRtv() ? "Y" : "N")
               << " | maxFps=" << (maxFps > 0 ? std::to_string(maxFps) : std::string("uncapped"))
               << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
               << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";

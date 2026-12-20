@@ -182,6 +182,10 @@ if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
     file(MAKE_DIRECTORY "${OVERLAY_DXIL_DIR}")
     set(ROT_DXIL "${OVERLAY_DXIL_DIR}/rot_warp.dxil")
     set(ROT_HDR "${OVERLAY_DXIL_DIR}/rot_warp_dxil.h")
+    set(ROT_VS_DXIL "${OVERLAY_DXIL_DIR}/rot_warp_vs.dxil")
+    set(ROT_VS_HDR "${OVERLAY_DXIL_DIR}/rot_warp_vs_dxil.h")
+    set(ROT_PS_DXIL "${OVERLAY_DXIL_DIR}/rot_warp_ps.dxil")
+    set(ROT_PS_HDR "${OVERLAY_DXIL_DIR}/rot_warp_ps_dxil.h")
     set(PROBE_DXIL "${OVERLAY_DXIL_DIR}/luma_probe.dxil")
     set(PROBE_HDR "${OVERLAY_DXIL_DIR}/luma_probe_dxil.h")
     add_custom_command(
@@ -201,6 +205,38 @@ if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
         COMMENT "Embedding rot_warp.dxil..."
     )
     add_custom_command(
+        OUTPUT "${ROT_VS_DXIL}"
+        COMMAND "${OPEN_REFLEX_DXC}" -T vs_6_0 -E vsMain -O3 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl" -Fo "${ROT_VS_DXIL}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl"
+        COMMENT "Compiling rot_warp_gfx.hlsl (vs_6_0)..."
+    )
+    add_custom_command(
+        OUTPUT "${ROT_VS_HDR}"
+        COMMAND "${CMAKE_COMMAND}"
+            -DINPUT_FILE="${ROT_VS_DXIL}"
+            -DOUTPUT_FILE="${ROT_VS_HDR}"
+            -DSYMBOL_NAME="g_rot_warp_vs_dxil"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        DEPENDS "${ROT_VS_DXIL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        COMMENT "Embedding rot_warp_vs.dxil..."
+    )
+    add_custom_command(
+        OUTPUT "${ROT_PS_DXIL}"
+        COMMAND "${OPEN_REFLEX_DXC}" -T ps_6_0 -E psMain -O3 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl" -Fo "${ROT_PS_DXIL}"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl"
+        COMMENT "Compiling rot_warp_gfx.hlsl (ps_6_0)..."
+    )
+    add_custom_command(
+        OUTPUT "${ROT_PS_HDR}"
+        COMMAND "${CMAKE_COMMAND}"
+            -DINPUT_FILE="${ROT_PS_DXIL}"
+            -DOUTPUT_FILE="${ROT_PS_HDR}"
+            -DSYMBOL_NAME="g_rot_warp_ps_dxil"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        DEPENDS "${ROT_PS_DXIL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        COMMENT "Embedding rot_warp_ps.dxil..."
+    )
+    add_custom_command(
         OUTPUT "${PROBE_DXIL}"
         COMMAND "${OPEN_REFLEX_DXC}" -T cs_6_0 -E main -O3 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/luma_probe.hlsl" -Fo "${PROBE_DXIL}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/luma_probe.hlsl"
@@ -216,7 +252,7 @@ if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
         DEPENDS "${PROBE_DXIL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
         COMMENT "Embedding luma_probe.dxil..."
     )
-    add_custom_target(open_framewarp_overlay_dxil DEPENDS "${ROT_HDR}" "${PROBE_HDR}")
+    add_custom_target(open_framewarp_overlay_dxil DEPENDS "${ROT_HDR}" "${ROT_VS_HDR}" "${ROT_PS_HDR}" "${PROBE_HDR}")
     add_executable(open-framewarp-overlay
         apps/rot_overlay/main.cpp
         apps/rot_overlay/mouse_input.cpp

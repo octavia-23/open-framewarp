@@ -44,7 +44,7 @@ public:
     RotOverlayDx12& operator=(const RotOverlayDx12&) = delete;
 
     // Initializes D3D12 device, compute pipeline, and (if hwnd != nullptr) flip-model swapchain.
-    bool init(HWND hwnd, uint32_t width, uint32_t height, bool preferLowPower = false);
+    bool init(HWND hwnd, uint32_t width, uint32_t height, bool preferLowPower = false, bool preferDirectRtv = true);
     void shutdown();
 
     bool resizeSwapchain(uint32_t width, uint32_t height);
@@ -80,7 +80,7 @@ public:
     ID3D12CommandQueue* queue() const { return queue_.Get(); }
     LUID adapterLuid() const { return adapterLuid_; }
     const std::wstring& adapterName() const { return adapterName_; }
-    bool directBackbufferUav() const { return directBackbufferUav_; }
+    bool directRtv() const { return directRtv_; }
     const std::string& lastError() const { return lastError_; }
 
 private:
@@ -97,7 +97,7 @@ private:
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swapchain_;
     HANDLE waitable_ = nullptr;
     bool allowTearing_ = false;
-    bool directBackbufferUav_ = false;
+    bool directRtv_ = false;
     LUID adapterLuid_{};
     std::wstring adapterName_;
 
@@ -110,10 +110,14 @@ private:
     uint64_t frameFence_[kFrames] = {};
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> gfxRootSig_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> gfxPso_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> probePso_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap_;
     uint32_t descStride_ = 0;
+    uint32_t rtvStride_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> cb_;
     uint8_t* cbMapped_ = nullptr;
