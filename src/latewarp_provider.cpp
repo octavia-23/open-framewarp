@@ -10,9 +10,11 @@
 
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 
 struct OpenReflexLatewarpHandle_T {
+    std::mutex mutex;
     open_reflex::Dx12FrameWarp backend;
     std::string lastError;
 };
@@ -20,6 +22,7 @@ struct OpenReflexLatewarpHandle_T {
 namespace {
 
 thread_local std::string g_lastCreateError;
+thread_local std::string g_lastHandleError;
 
 #if defined(_WIN64) || defined(__x86_64__) || defined(__aarch64__)
 static_assert(sizeof(OpenReflexLatewarpEvalDesc) == 136,
@@ -118,6 +121,7 @@ ORFX_API int32_t OpenReflex_Latewarp_EvaluateFenced(OpenReflexLatewarpHandle han
     if (!handle || !cmdList || !desc) {
         return -1;
     }
+    std::lock_guard<std::mutex> lock(handle->mutex);
     if (!outToken) {
         handle->lastError = "outToken is required; call Retire() or Discard() on the returned token";
         return -1;
@@ -216,6 +220,7 @@ ORFX_API void OpenReflex_Latewarp_Retire(OpenReflexLatewarpHandle handle,
                                          const OpenReflexLatewarpToken* token)
 {
     if (!handle || !token) return;
+    std::lock_guard<std::mutex> lock(handle->mutex);
     handle->backend.retireFrame(toInternalToken(*token));
 }
 
@@ -223,6 +228,7 @@ ORFX_API void OpenReflex_Latewarp_Discard(OpenReflexLatewarpHandle handle,
                                           const OpenReflexLatewarpToken* token)
 {
     if (!handle || !token) return;
+    std::lock_guard<std::mutex> lock(handle->mutex);
     handle->backend.discardFrame(toInternalToken(*token));
 }
 
@@ -236,7 +242,9 @@ ORFX_API const char* OpenReflex_Latewarp_GetLastError(OpenReflexLatewarpHandle h
     if (!handle) {
         return g_lastCreateError.empty() ? "null handle" : g_lastCreateError.c_str();
     }
-    return handle->lastError.c_str();
+    std::lock_guard<std::mutex> lock(handle->mutex);
+    g_lastHandleError = handle->lastError;
+    return g_lastHandleError.c_str();
 }
 
 } // extern "C"

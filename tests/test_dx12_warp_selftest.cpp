@@ -12,13 +12,17 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -1372,6 +1376,124 @@ int main(int argc, char** argv)
 
         hudlessA = savedHud;
         uploadAll(depthA, true);
+    }
+
+    // Test 14: Provider ABI v2 multi-threaded concurrency invariant.
+    // 4 threads concurrently call EvaluateFenced, Discard, and GetLastError on a single
+    // OpenReflexLatewarpHandle (each owning its own command allocator + list).
+    // Verifies: unique monotonic tokenIds, clean -6 handling, and zero leaked slots after join.
+    if (HMODULE dll = LoadLibraryA("open_latewarp_provider.dll")) {
+        auto fnCreate = reinterpret_cast<decltype(&OpenReflex_Latewarp_Create)>(GetProcAddress(dll, "OpenReflex_Latewarp_Create"));
+        auto fnEvalFenced = reinterpret_cast<decltype(&OpenReflex_Latewarp_EvaluateFenced)>(GetProcAddress(dll, "OpenReflex_Latewarp_EvaluateFenced"));
+        auto fnDiscard = reinterpret_cast<decltype(&OpenReflex_Latewarp_Discard)>(GetProcAddress(dll, "OpenReflex_Latewarp_Discard"));
+        auto fnDestroy = reinterpret_cast<decltype(&OpenReflex_Latewarp_Destroy)>(GetProcAddress(dll, "OpenReflex_Latewarp_Destroy"));
+        auto fnErr = reinterpret_cast<decltype(&OpenReflex_Latewarp_GetLastError)>(GetProcAddress(dll, "OpenReflex_Latewarp_GetLastError"));
+        CHECK(fnCreate && fnEvalFenced && fnDiscard && fnDestroy && fnErr);
+        if (fnCreate && fnEvalFenced && fnDiscard && fnDestroy && fnErr) {
+            OpenReflexLatewarpCreateDesc cd{device.Get(), kWidth, kHeight};
+            OpenReflexLatewarpHandle h = nullptr;
+            CHECK(fnCreate(&cd, &h) == 0 && h != nullptr);
+            if (h) {
+                constexpr int kThreads = 4;
+                constexpr int kIters = 64;
+                std::mutex idsMu;
+                std::set<uint64_t> seenIds;
+                std::atomic<int> okCount{0};
+                std::atomic<int> badRc{0};
+                std::atomic<int> dupId{0};
+                std::atomic<int> nullErr{0};
+
+                std::vector<std::thread> workers;
+                workers.reserve(kThreads);
+                for (int t = 0; t < kThreads; ++t) {
+                    workers.emplace_back([&, t] {
+                        ComPtr<ID3D12CommandAllocator> tAlloc;
+                        ComPtr<ID3D12GraphicsCommandList> tCmd;
+                        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&tAlloc))) ||
+                            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, tAlloc.Get(), nullptr, IID_PPV_ARGS(&tCmd)))) {
+                            badRc.fetch_add(1);
+                            return;
+                        }
+                        tCmd->Close();
+                        std::vector<uint64_t> localIds;
+                        localIds.reserve(kIters);
+                        for (int i = 0; i < kIters; ++i) {
+                            if (FAILED(tAlloc->Reset()) || FAILED(tCmd->Reset(tAlloc.Get(), nullptr))) {
+                                badRc.fetch_add(1);
+                                break;
+                            }
+                            OpenReflexLatewarpEvalDesc ed{};
+                            ed.structSize = sizeof(ed);
+                            ed.width = kWidth;
+                            ed.height = kHeight;
+                            ed.hudless = texHudless.Get();
+                            ed.depth = texDepth.Get();
+                            ed.output = texOut.Get();
+                            ed.targetWorldToView = camB.worldToView.m.data();
+                            ed.targetViewToClip = camB.viewToClip.m.data();
+                            ed.renderedWorldToView = camA.worldToView.m.data();
+                            ed.renderedViewToClip = camA.viewToClip.m.data();
+                            ed.depthInverted = 1u;
+                            ed.holeFillMode = OPEN_REFLEX_HOLE_FILL_NEIGHBOR_INPAINT;
+                            ed.frameId = static_cast<uint32_t>(t * 1000 + i);
+                            OpenReflexLatewarpToken tok{};
+                            const int32_t rc = fnEvalFenced(h, tCmd.Get(), &ed, &tok);
+                            if (rc == 0) {
+                                if (!tok.valid || tok.tokenId == 0) badRc.fetch_add(1);
+                                else localIds.push_back(tok.tokenId);
+                                fnDiscard(h, &tok);
+                                okCount.fetch_add(1);
+                            } else if (rc == -6) {
+                                const char* e = fnErr(h);
+                                if (!e || !e[0]) nullErr.fetch_add(1);
+                            } else {
+                                badRc.fetch_add(1);
+                            }
+                            tCmd->Close();
+                        }
+                        std::lock_guard<std::mutex> lk(idsMu);
+                        for (uint64_t id : localIds) {
+                            if (!seenIds.insert(id).second) dupId.fetch_add(1);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+
+                // All 8 slots must now be free (zero leaks under contention).
+                CHECK(SUCCEEDED(alloc->Reset()));
+                CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+                OpenReflexLatewarpToken hold[Dx12FrameWarp::ringSize()] = {};
+                int acquired = 0;
+                for (uint32_t s = 0; s < Dx12FrameWarp::ringSize(); ++s) {
+                    OpenReflexLatewarpEvalDesc ed{};
+                    ed.structSize = sizeof(ed);
+                    ed.width = kWidth;
+                    ed.height = kHeight;
+                    ed.hudless = texHudless.Get();
+                    ed.depth = texDepth.Get();
+                    ed.output = texOut.Get();
+                    ed.targetWorldToView = camA.worldToView.m.data();
+                    ed.targetViewToClip = camA.viewToClip.m.data();
+                    ed.renderedWorldToView = camA.worldToView.m.data();
+                    ed.renderedViewToClip = camA.viewToClip.m.data();
+                    ed.depthInverted = 1u;
+                    ed.isRenderedFrame = 1u;
+                    if (fnEvalFenced(h, cmd.Get(), &ed, &hold[s]) == 0 && hold[s].valid) ++acquired;
+                }
+                for (int s = 0; s < acquired; ++s) fnDiscard(h, &hold[s]);
+                CHECK(SUCCEEDED(cmd->Close()));
+                std::cout << "[Test 14] Provider 4-thread stress: ok=" << okCount.load()
+                          << " dupId=" << dupId.load() << " badRc=" << badRc.load()
+                          << " nullErr=" << nullErr.load() << " freeSlots=" << acquired << "\n";
+                CHECK(okCount.load() == kThreads * kIters);
+                CHECK(dupId.load() == 0);
+                CHECK(badRc.load() == 0);
+                CHECK(nullErr.load() == 0);
+                CHECK(acquired == static_cast<int>(Dx12FrameWarp::ringSize()));
+                fnDestroy(h);
+            }
+        }
+        FreeLibrary(dll);
     }
 
     warp.shutdown();
