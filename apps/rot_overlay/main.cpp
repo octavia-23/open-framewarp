@@ -2,13 +2,17 @@
 #include "delay_estimator.hpp"
 #include "mouse_input.hpp"
 #include "overlay_dx12.hpp"
+#include "rotation_guard.hpp"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "open_reflex/latency_pacer.hpp"
+#include "open_reflex/windows_deadline.hpp"
 #include <dwmapi.h>
 #include <winrt/base.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -24,7 +28,41 @@ using namespace rot_overlay;
 
 namespace {
 
+bool hdrDesktop(HWND window, bool fallback)
+{
+    using Microsoft::WRL::ComPtr;
+    const auto monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return fallback;
+    for (UINT i = 0; ; ++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
+        for (UINT j = 0; ; ++j) {
+            ComPtr<IDXGIOutput> output;
+            if (FAILED(adapter->EnumOutputs(j, &output))) break;
+            ComPtr<IDXGIOutput6> advanced;
+            DXGI_OUTPUT_DESC1 desc{};
+            if (SUCCEEDED(output.As(&advanced)) && SUCCEEDED(advanced->GetDesc1(&desc)) &&
+                desc.Monitor == monitor)
+                return desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        }
+    }
+    return fallback;
+}
+
 constexpr double kPi = 3.14159265358979323846;
+
+void printAgePercentiles(const char* label, std::vector<double>& samples)
+{
+    if (samples.empty()) return;
+    std::sort(samples.begin(), samples.end());
+    const auto percentile = [&](double fraction) {
+        return samples[static_cast<size_t>(std::ceil(fraction * samples.size())) - 1];
+    };
+    std::cout << " " << label << "Ms(p50/p95/p99)="
+              << percentile(0.50) << "/" << percentile(0.95) << "/" << percentile(0.99);
+    samples.clear();
+}
 
 bool containsCaseInsensitive(const std::wstring& hay, const std::wstring& needle)
 {
@@ -116,6 +154,59 @@ int runSelftest(bool lowPower)
         const AngleDelta dl = mt.sampleWarpDelta(2.040); // now-30ms = 2.010 -> past sample is t=2.000
         check(std::fabs(dl.yawRad * 180.0 / kPi - 5.0) < 1e-4, "delay-locked ring = +5 deg");
     }
+
+    for (bool locked : {false, true}) {
+        MouseTracker mouse;
+        mouse.setDelayLocked(locked);
+        mouse.injectSample(1.0, 1, 0);
+        mouse.sampleWarpDelta(1.0);
+        mouse.injectSample(2.990, 400, -200);
+        mouse.resetWarpDelta();
+        const auto resumed = mouse.sampleWarpDelta(3.0);
+        check(resumed.yawRad == 0 && resumed.pitchRad == 0, "discard paused motion on resume");
+        mouse.injectSample(3.005, 10, 0);
+        const auto fresh = mouse.sampleWarpDelta(3.010);
+        check(std::fabs(fresh.yawRad * 180.0 / kPi - 0.22) < 1e-6 && fresh.pitchRad == 0,
+              "only fresh movement contributes after resume");
+    }
+
+    {
+        MouseTracker mouse;
+        for (int i = 0; i < 16; ++i) {
+            const bool started = mouse.start();
+            mouse.stop();
+            check(started, "raw input tracker starts and stops immediately");
+        }
+    }
+
+    {
+        MouseTracker mouse;
+        for (int i = 0; i < 5000; ++i) {
+            mouse.injectSample(1.0 + i / 8000.0, 1, 0);
+        }
+        MouseTracker::History history;
+        mouse.snapshotHistory(history);
+        check(!history.coversStart(1.0) && history.coversStart(1.2), "mouse snapshot detects history overwritten at 8 kHz");
+        for (int i = 5000; i < 10000; ++i) {
+            mouse.injectSample(1.0 + i / 8000.0, 1, 0);
+        }
+        const auto delta = history.queryDeltaBetween(1.2, 1.25);
+        check(std::fabs(delta.yawRad * 180.0 / kPi - 8.8) < 1e-6,
+              "mouse snapshot preserves motion across live ring wraparound");
+    }
+
+    const float controlTanY = static_cast<float>(std::tan(kPi / 6.0));
+    const auto controlIdle = limitControlRotation({}, controlTanY);
+    check(controlIdle.yawRad == 0.0 && controlIdle.pitchRad == 0.0, "Control leaves idle view untouched");
+    const AngleDelta slowPan{0.002, -0.001};
+    const auto controlPan = limitControlRotation(slowPan, controlTanY);
+    check(controlPan.yawRad == slowPan.yawRad && controlPan.pitchRad == slowPan.pitchRad,
+          "Control keeps small corrections");
+    const auto controlFlick = limitControlRotation({0.24, -0.12}, controlTanY);
+    const double centerPixels = std::tan(std::hypot(controlFlick.yawRad, controlFlick.pitchRad)) *
+                                540.0 / controlTanY;
+    check(centerPixels > 7.0 && centerPixels < 7.6 && controlFlick.pitchRad == -0.5 * controlFlick.yawRad,
+          "Control limits the combined correction to a small screen displacement");
 
     // 2. GPU homography tests at 1920x1080.
     RotOverlayDx12 dx;
@@ -217,6 +308,81 @@ int runSelftest(bool lowPower)
     // 2.5 Border fill check: clampBorder=false must produce black on exposed left/right edge under +5 deg yaw.
     const size_t ei = (static_cast<size_t>(200) * W + (W - 2)) * 4;
     check(out[ei + 0] == 0 && out[ei + 1] == 0 && out[ei + 2] == 0, "exposed border is black when clampBorder=false");
+
+    for (bool graphics : {false, true}) {
+        OverlaySettings mask{};
+        mask.crosshairRadiusPx = 0;
+        mask.overscan = 1;
+        const auto marker = (size_t(H / 2) * W + W / 3) * 4;
+        for (int frame = 0; frame < 4; ++frame) {
+            const auto bg = uint8_t(20 + frame * 35);
+            std::fill(src.begin(), src.end(), bg);
+            src[marker + 1] = 255;
+            src[marker] = src[marker + 2] = 0;
+            mask.staticHud = frame != 0;
+            check(dx.runOffscreenTest(W, H, src.data(), dBig, mask, false, out.data(), nullptr, graphics,
+                                      1.0 + frame * 0.01),
+                  "temporal HUD fixture");
+            check(out[marker + 1] == (frame == 3 ? 255 : bg), "stable HUD after two previous frames");
+        }
+        check(dx.runOffscreenTest(W, H, src.data(), dBig, mask, false, out.data(), nullptr, graphics, 1.03),
+              "input-only repeat fixture");
+        check(out[marker + 1] == 255, "repeat preserves distinct history");
+        src[marker + 1] = 0;
+        check(dx.runOffscreenTest(W, H, src.data(), dBig, mask, false, out.data(), nullptr, graphics),
+              "temporal HUD rejection fixture");
+        check(out[marker + 1] == 125, "changed marker returns to warped scene");
+    }
+
+    // Exercise the ReShade projection with a straight line near the viewport edge.
+    // Any out-of-frame sample is black against the nonblack test image.
+    const uint32_t lineX = W / 8;
+    std::fill(src.begin(), src.end(), uint8_t{32});
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = lineX - 2; x <= lineX + 2; ++x) {
+            const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+            std::fill_n(src.data() + i, 4, uint8_t{255});
+        }
+    }
+    cfg.crosshairRadiusPx = 0.0;
+    cfg.hudBottomPx = 0;
+    cfg.overscan = kWarpGuardZoom;
+    const auto lineCentroid = [&](uint32_t y) {
+        double weight = 0.0;
+        double moment = 0.0;
+        for (uint32_t x = 0; x < W; ++x) {
+            const size_t i = (static_cast<size_t>(y) * W + x) * 4;
+            const int value = std::max(0, static_cast<int>(out[i]) - 32);
+            weight += value;
+            moment += x * value;
+        }
+        return weight > 0.0 ? moment / weight : -1.0;
+    };
+    check(dx.runOffscreenTest(W, H, src.data(), {}, cfg, false, out.data(), nullptr, true),
+          "guarded graphics warp at rest");
+    const double lineAtRest = lineCentroid(H / 2);
+    const double expectedAtRest = (lineX + 0.5 - W * 0.5) * kWarpGuardZoom + W * 0.5 - 0.5;
+    check(std::fabs(lineAtRest - expectedAtRest) < 0.25, "idle gameplay keeps the same guard-band zoom");
+
+    for (const double sign : {-1.0, 1.0}) {
+        for (const double degrees : {0.25, 12.0}) {
+            const AngleDelta request{sign * degrees * kPi / 180.0, 0.8 * degrees * kPi / 180.0};
+            const auto fit = fitRotationToFrame(request, static_cast<float>(tanX), static_cast<float>(tanY), W, H);
+            check(degrees > 1.0 || (fit.yawRad == request.yawRad && fit.pitchRad == request.pitchRad),
+                  "slow pan keeps the requested correction");
+            check(dx.runOffscreenTest(W, H, src.data(), fit, cfg, false, out.data(), nullptr, true),
+                  "guarded graphics warp with yaw and pitch");
+            bool covered = true;
+            for (size_t i = 0; i < out.size(); i += 4) covered &= out[i] >= 32;
+            check(covered, "guard band keeps every pixel in bounds");
+            const double top = lineCentroid(H / 8);
+            const double center = lineCentroid(H / 2);
+            const double bottom = lineCentroid(7 * H / 8);
+            check(top > 0.0 && bottom > 0.0 && std::fabs(center - (top + bottom) * 0.5) < 0.25,
+                  "line stays straight near the edge");
+            check((lineAtRest - center) * sign > 1.0, "yaw shifts the scene in the correct direction");
+        }
+    }
 
     // 3. Quantitative 20 FPS / 30 FPS / 2x-4x MFG tracking-error simulation (step flick + continuous pan).
     // Measures mean residual angle error (deg) between true mouse angle and displayed frame angle.
@@ -346,6 +512,9 @@ int runSelftest(bool lowPower)
 
 LRESULT CALLBACK overlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (msg == WM_NCHITTEST) {
+        return HTTRANSPARENT;
+    }
     if (msg == WM_DESTROY) {
         PostQuitMessage(0);
         return 0;
@@ -372,6 +541,10 @@ void printHelp()
               << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
               << "  --auto-delay         Enable optical-flow auto delay estimation (implies delay-locked)\n"
               << "  --max-fps <N>        Overlay FPS cap (default: display Hz; 0 = uncapped)\n"
+              << "  --vrr-hz <Hz>        Leave headroom below a known VRR ceiling\n"
+              << "  --precise-pacing     Spin for the last 0.5 ms of each timer wait\n"
+              << "  --scrgb / --sdr      Override automatic HDR desktop detection\n"
+              << "  --static-hud         Detect stable HUD pixels across three captures\n"
               << "  --compute-copy       Use compute + CopyResource instead of direct RTV shader\n"
               << "  --debug-probe        Print per-probe luma/events/frame-time diagnostics\n"
               << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
@@ -386,6 +559,10 @@ void printHelp()
 
 int main(int argc, char** argv)
 {
+    // Opt into physical pixels so DWM never stretches a 1536x864 logical window by 1.25x on scaled displays.
+    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+        SetProcessDPIAware();
+    }
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     bool listWindows = false;
@@ -402,7 +579,11 @@ int main(int argc, char** argv)
     bool autoDelay = false;
     bool debugProbe = false;
     bool preferDirectRtv = true;
-    int maxFps = -1; // -1 = auto display refresh rate, 0 = uncapped
+    double maxFps = -1; // -1 = auto display refresh rate, 0 = uncapped
+    double vrrCap = 0;
+    bool precisePacing = false;
+    bool allowCapture = false;
+    int colorOverride = -1;
     bool invertY = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -424,7 +605,20 @@ int main(int argc, char** argv)
         else if (a == "--decay-ms" && i + 1 < argc) decayMs = std::clamp(std::atof(argv[++i]), 5.0, 500.0);
         else if (a == "--delay-locked") delayLocked = true;
         else if (a == "--auto-delay") { autoDelay = true; delayLocked = true; }
-        else if (a == "--max-fps" && i + 1 < argc) maxFps = std::max(0, std::atoi(argv[++i]));
+        else if (a == "--max-fps" && i + 1 < argc) {
+            maxFps = std::max(0.0, std::atof(argv[++i]));
+            if (maxFps > 0) maxFps = std::clamp(maxFps, 1.0, 10000.0);
+        }
+        else if (a == "--vrr-hz" && i + 1 < argc) {
+            const double hz = std::atof(argv[++i]);
+            if (hz < 1 || hz > 10000 || !std::isfinite(hz)) return 1;
+            vrrCap = open_reflex::LatencyPacer::vrrCap(hz);
+        }
+        else if (a == "--precise-pacing") precisePacing = true;
+        else if (a == "--allow-capture") allowCapture = true;
+        else if (a == "--scrgb") colorOverride = 1;
+        else if (a == "--static-hud") cfg.staticHud = true;
+        else if (a == "--sdr") colorOverride = 0;
         else if (a == "--compute-copy") preferDirectRtv = false;
         else if (a == "--debug-probe") debugProbe = true;
         else if (a == "--black-borders") cfg.clampBorder = false;
@@ -487,21 +681,34 @@ int main(int argc, char** argv)
         return 1;
     }
     SetLayeredWindowAttributes(overlayHwnd, 0, 255, LWA_ALPHA);
-    // Exclude our own overlay from WGC capture so there is zero self-capture feedback loop.
-    if (!SetWindowDisplayAffinity(overlayHwnd, WDA_EXCLUDEFROMCAPTURE)) {
+    // Exclude our own overlay from monitor-level captures by default so screen recorders never see it.
+    // Opt-in --allow-capture is used only for external DXGI OutputDuplication pixel-latency benchmarks
+    // (WGC uses CreateForWindow(targetHwnd), which captures only the game window, never the overlay).
+    if (!allowCapture && !SetWindowDisplayAffinity(overlayHwnd, WDA_EXCLUDEFROMCAPTURE)) {
         std::cerr << "Warning: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (" << GetLastError() << ")\n";
     }
 
     RotOverlayDx12 dx;
-    if (!dx.init(overlayHwnd, static_cast<uint32_t>(initW), static_cast<uint32_t>(initH), lowPower, preferDirectRtv)) {
-        std::cerr << "DX12 init failed: " << dx.lastError() << "\n";
-        DestroyWindow(overlayHwnd);
-        return 1;
-    }
-
     WgcCapture capture;
-    if (!capture.start(targetHwnd, dx.device(), dx.adapterLuid())) {
-        std::cerr << "WGC capture failed: " << capture.lastError() << "\n";
+    bool desktopHdr = colorOverride < 0 ? hdrDesktop(targetHwnd, false) : colorOverride == 1;
+    bool scRgb = false;
+    auto startPipeline = [&](uint32_t width, uint32_t height) {
+        auto start = [&](bool hdr) {
+            scRgb = hdr;
+            if (!dx.init(overlayHwnd, width, height, lowPower, preferDirectRtv, hdr)) {
+                std::cerr << "DX12 init failed: " << dx.lastError() << "\n";
+                return false;
+            }
+            if (capture.start(targetHwnd, dx.device(), dx.adapterLuid(), hdr)) return true;
+            std::cerr << "WGC capture failed: " << capture.lastError() << "\n";
+            return false;
+        };
+        if (start(desktopHdr)) return true;
+        if (!desktopHdr || colorOverride >= 0) return false;
+        std::cerr << "Retrying with SDR capture and output\n";
+        return start(false);
+    };
+    if (!startPipeline(initW, initH)) {
         DestroyWindow(overlayHwnd);
         return 1;
     }
@@ -512,8 +719,15 @@ int main(int argc, char** argv)
     mouse.setDecayMs(decayMs);
     mouse.setDelayLocked(delayLocked);
     mouse.setInvertY(invertY);
-    mouse.start();
+    if (!mouse.start()) {
+        std::cerr << "Failed to register overlay raw mouse input\n";
+        capture.stop();
+        dx.shutdown();
+        DestroyWindow(overlayHwnd);
+        return 1;
+    }
 
+    if (vrrCap > 0) maxFps = maxFps > 0 ? std::min(maxFps, vrrCap) : vrrCap;
     if (maxFps < 0) {
         DEVMODEW dm{};
         dm.dmSize = sizeof(dm);
@@ -523,21 +737,16 @@ int main(int argc, char** argv)
             maxFps = 144;
         }
     }
-    const double framePeriodSec = (maxFps > 0) ? (1.0 / static_cast<double>(maxFps)) : 0.0;
-    HANDLE paceTimer = nullptr;
-#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
-#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
-#endif
-    if (maxFps > 0) {
-        paceTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (!paceTimer) {
-            paceTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
-        }
-    }
+    open_reflex::LatencyPacer pacer;
+    pacer.configure({maxFps, 4});
+    open_reflex::WindowsDeadline timer;
+    const auto nowNs = [] { return static_cast<uint64_t>(MouseTracker::nowSeconds() * 1e9); };
 
     std::cout << "Overlay active on: " << wideToUtf8(targetTitle) << " (" << initW << "x" << initH << ")\n";
     std::cout << "GPU: " << wideToUtf8(dx.adapterName())
               << " | directRTV=" << (dx.directRtv() ? "Y" : "N")
+              << " | zeroInterval=" << (capture.zeroInterval() ? "Y" : "N")
+              << " | color=" << (scRgb ? "scRGB" : "SDR")
               << " | maxFps=" << (maxFps > 0 ? std::to_string(maxFps) : std::string("uncapped"))
               << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
               << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";
@@ -545,8 +754,8 @@ int main(int argc, char** argv)
     bool pF8 = false, pF9 = false, pF10 = false, pF11 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
     const double tStart = MouseTracker::nowSeconds();
     double lastStatus = tStart;
-    double nextFrameTime = tStart;
     double lastZCheck = tStart;
+    double lastColorCheck = tStart;
     RECT lastWinRect = wr;
     uint64_t presented = 0;
     uint64_t skipped = 0;
@@ -560,13 +769,36 @@ int main(int argc, char** argv)
     bool cfgDirty = true;
     double sumRenderUs = 0.0;
     uint64_t renderSamples = 0;
+    std::vector<double> captureAgeMs;
+    std::vector<double> inputAgeMs;
+    struct PresentTimes {
+        uint32_t id = 0;
+        bool valid = false;
+        double captureSec = 0.0;
+        double reportSec = 0.0;
+    };
+    std::array<PresentTimes, 256> displayPending{};
+    std::vector<double> captureDisplayAgeMs;
+    std::vector<double> inputDisplayAgeMs;
     DelayEstimator delayEst;
     float probeLuma[DelayEstimator::kGridPixels] = {};
     const double savedCross = (cfg.crosshairRadiusPx > 0.0) ? cfg.crosshairRadiusPx : 12.0;
 
+    bool overlayShown = true;
+    const auto setOverlayVisible = [&](bool visible) {
+        if (visible == overlayShown) return;
+        ShowWindow(overlayHwnd, visible ? SW_SHOWNA : SW_HIDE);
+        if (visible) {
+            SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        overlayShown = visible;
+    };
+
     MSG msg{};
     bool running = true;
+    int exitCode = 0;
     while (running) {
+        pacer.recordFrame(nowNs());
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) running = false;
             TranslateMessage(&msg);
@@ -621,47 +853,107 @@ int main(int argc, char** argv)
         const double loopNow = MouseTracker::nowSeconds();
         RECT tr{};
         if (getVisibleWindowRect(targetHwnd, tr)) {
+            if (colorOverride < 0 && loopNow - lastColorCheck >= 1.0) {
+                lastColorCheck = loopNow;
+                const bool hdr = hdrDesktop(targetHwnd, desktopHdr);
+                if (hdr != desktopHdr) {
+                    desktopHdr = hdr;
+                    if (!dx.waitGpu(2000)) { exitCode = 1; break; }
+                    capture.stop();
+                    if (!startPipeline(std::max<LONG>(64, tr.right - tr.left),
+                                       std::max<LONG>(64, tr.bottom - tr.top))) {
+                        exitCode = 1;
+                        break;
+                    }
+                    std::cout << "[overlay] color=" << (scRgb ? "scRGB" : "SDR") << "\n";
+                    displayPending = {};
+                    lastPresentedCap = UINT64_MAX;
+                    lastProbedCap = 0;
+                    delayEst.reset();
+                    mouse.resetWarpDelta();
+                    cfgDirty = true;
+                }
+            }
             const bool rectChanged = (tr.left != lastWinRect.left || tr.top != lastWinRect.top ||
                                       tr.right != lastWinRect.right || tr.bottom != lastWinRect.bottom);
             if (rectChanged) {
                 const int tw = std::max<int>(64, tr.right - tr.left);
                 const int th = std::max<int>(64, tr.bottom - tr.top);
-                SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th));
-                lastWinRect = tr;
+                SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th,
+                             SWP_NOACTIVATE | (overlayShown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+                if (dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th))) {
+                    lastWinRect = tr;
+                    displayPending = {};
+                }
                 lastZCheck = loopNow;
                 cfgDirty = true;
-            } else if (loopNow - lastZCheck >= 0.5) {
+            } else if (overlayShown && loopNow - lastZCheck >= 0.5) {
                 SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 lastZCheck = loopNow;
             }
         }
 
+        const bool menuOpen = isCursorVisible();
+        const bool passthrough = (!cfg.enabled || menuOpen);
+        // Hide the overlay completely while menus are open or warp is disabled so clicks and pixels go straight to the game.
+        if (passthrough && !smoke && !autoDelay) {
+            if (menuOpen) ++menuOpenFrames;
+            setOverlayVisible(false);
+            lastPassthrough = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            continue;
+        }
+        setOverlayVisible(true);
+
         ID3D12Resource* src = nullptr;
         uint32_t sw = 0, sh = 0;
         uint64_t capNum = 0;
-        if (capture.acquireLatestFrame(dx.queue(), &src, &sw, &sh, &capNum)) {
-            const bool menuOpen = isCursorVisible();
+        double captureTimeSec = 0.0;
+        bool waitedOnInput = false;
+        if (dx.waitForFrame() && capture.acquireLatestFrame(dx.queue(), &src, &sw, &sh, &capNum, &captureTimeSec)) {
             if (menuOpen) ++menuOpenFrames;
-            const bool passthrough = (!cfg.enabled || menuOpen);
-            const AngleDelta delta = passthrough ? AngleDelta{} : mouse.sampleWarpDelta();
+            double reportTimeSec = 0.0;
+            const AngleDelta delta = passthrough ? AngleDelta{} :
+                                      mouse.sampleWarpDelta(-1.0, debugProbe ? &reportTimeSec : nullptr);
             const bool needProbe = autoDelay && !menuOpen && (capNum != lastProbedCap);
             const bool unchanged = !cfgDirty && !needProbe && (capNum == lastPresentedCap) &&
                                    (passthrough == lastPassthrough) &&
                                    (std::fabs(delta.yawRad - lastDelta.yawRad) < 1e-6) &&
                                    (std::fabs(delta.pitchRad - lastDelta.pitchRad) < 1e-6);
             if (unchanged) {
+                capture.releaseFrame(dx.queue(), false);
                 ++skipped;
-                if (framePeriodSec == 0.0) {
+                // Wake immediately on the next WM_INPUT packet instead of sleeping blindly.
+                if (HANDLE ev = static_cast<HANDLE>(mouse.inputEvent())) {
+                    waitedOnInput = (WaitForSingleObject(ev, 1) == WAIT_OBJECT_0);
+                } else if (!pacer.periodNs()) {
                     std::this_thread::sleep_for(std::chrono::microseconds(250));
                 }
             } else {
                 const double t0 = debugProbe ? MouseTracker::nowSeconds() : 0.0;
-                if (dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg, passthrough,
-                                        needProbe, capture.lastFrameTimeSec())) {
+                const bool submitted = dx.renderAndPresent(src, D3D12_RESOURCE_STATE_COMMON, sw, sh, delta, cfg,
+                                                           passthrough, needProbe, captureTimeSec);
+                const double presentReturnedSec = debugProbe ? MouseTracker::nowSeconds() : 0.0;
+                if (!capture.releaseFrame(dx.queue(), submitted)) {
+                    std::cerr << "[overlay] Failed to signal capture retirement fence\n";
+                    exitCode = 1;
+                    break;
+                }
+                if (submitted) {
                     if (debugProbe) {
-                        sumRenderUs += (MouseTracker::nowSeconds() - t0) * 1e6;
+                        uint32_t presentId = 0;
+                        if (dx.latestPresentId(presentId)) {
+                            displayPending[presentId % displayPending.size()] =
+                                {presentId, true, captureTimeSec, reportTimeSec};
+                        }
+                        sumRenderUs += (presentReturnedSec - t0) * 1e6;
                         ++renderSamples;
+                        if (captureTimeSec > 0.0 && presentReturnedSec >= captureTimeSec) {
+                            captureAgeMs.push_back((presentReturnedSec - captureTimeSec) * 1000.0);
+                        }
+                        if (reportTimeSec > 0.0 && presentReturnedSec >= reportTimeSec) {
+                            inputAgeMs.push_back((presentReturnedSec - reportTimeSec) * 1000.0);
+                        }
                     }
                     ++presented;
                     lastPresentedCap = capNum;
@@ -701,11 +993,34 @@ int main(int argc, char** argv)
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        if (dx.submissionFailed()) {
+            std::cerr << "[overlay] " << dx.lastError() << "\n";
+            exitCode = 1;
+            break;
+        }
+
+        if (debugProbe) {
+            uint32_t presentId = 0;
+            double displayTimeSec = 0.0;
+            if (dx.readDisplayTiming(presentId, displayTimeSec)) {
+                auto& times = displayPending[presentId % displayPending.size()];
+                if (times.valid && times.id == presentId) {
+                    if (times.captureSec > 0.0 && displayTimeSec >= times.captureSec) {
+                        captureDisplayAgeMs.push_back((displayTimeSec - times.captureSec) * 1000.0);
+                    }
+                    if (times.reportSec > 0.0 && displayTimeSec >= times.reportSec) {
+                        inputDisplayAgeMs.push_back((displayTimeSec - times.reportSec) * 1000.0);
+                    }
+                    times.valid = false;
+                }
+            }
+        }
 
         const double now = MouseTracker::nowSeconds();
         if (now - lastStatus >= 1.0) {
             std::cout << "[overlay] presented=" << presented
                       << " captured=" << capture.capturedFrames()
+                      << " staticFrames=" << capture.staticFrames()
                       << " mouseSamples=" << mouse.sampleCount();
             if (autoDelay) {
                 const auto est = delayEst.current();
@@ -719,7 +1034,12 @@ int main(int argc, char** argv)
                           << " probeSent=" << probeDispatched
                           << " probeGot=" << probePolled
                           << " ev=" << delayEst.current().motionEvents
-                          << " avgFrameMs=" << (avgUs / 1000.0) << "]";
+                          << " avgFrameMs=" << (avgUs / 1000.0);
+                printAgePercentiles("captureToPresentReturn", captureAgeMs);
+                printAgePercentiles("latestInputToPresentReturn", inputAgeMs);
+                printAgePercentiles("captureToDxgiDisplay", captureDisplayAgeMs);
+                printAgePercentiles("latestInputToDxgiDisplay", inputDisplayAgeMs);
+                std::cout << "]";
             }
             std::cout << "\n";
             lastStatus = now;
@@ -733,33 +1053,30 @@ int main(int argc, char** argv)
             break;
         }
 
-        // Low-CPU high-resolution pacing to display Hz (or --max-fps).
-        if (framePeriodSec > 0.0) {
-            nextFrameTime += framePeriodSec;
-            const double after = MouseTracker::nowSeconds();
-            if (nextFrameTime < after - framePeriodSec) {
-                nextFrameTime = after + framePeriodSec;
-            }
-            const double waitSec = nextFrameTime - after;
-            if (waitSec > 0.0002) {
-                if (paceTimer) {
-                    LARGE_INTEGER due{};
-                    due.QuadPart = -static_cast<LONGLONG>(waitSec * 1e7);
-                    SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE);
-                    WaitForSingleObject(paceTimer, 50);
+        if (pacer.periodNs() && !waitedOnInput) {
+            const uint64_t nowTick = nowNs();
+            const uint64_t deadline = pacer.nextDeadlineNs();
+            if (deadline > nowTick) {
+                // In active warp mode, allow a fresh WM_INPUT event to wake and re-warp immediately.
+                HANDLE ev = (!passthrough) ? static_cast<HANDLE>(mouse.inputEvent()) : nullptr;
+                if (ev) {
+                    const uint64_t waitNs = deadline - nowTick;
+                    const DWORD waitMs = static_cast<DWORD>(std::min<uint64_t>(100ull, (waitNs + 999999ull) / 1000000ull));
+                    if (waitMs > 0) {
+                        WaitForSingleObject(ev, waitMs);
+                    }
                 } else {
-                    std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(waitSec * 1e6)));
+                    timer.waitUntil(deadline, nowNs, precisePacing ? 500000 : 0);
                 }
             }
         }
     }
 
-    if (paceTimer) CloseHandle(paceTimer);
-
     mouse.stop();
+    dx.waitGpu();
     capture.stop();
     dx.shutdown();
     DestroyWindow(overlayHwnd);
-    std::cout << "clean exit\n";
-    return 0;
+    if (exitCode == 0) std::cout << "clean exit\n";
+    return exitCode;
 }

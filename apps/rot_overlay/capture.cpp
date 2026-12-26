@@ -7,10 +7,12 @@
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Graphics.Capture.h>
 #include <winrt/Windows.Graphics.DirectX.Direct3D11.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -71,76 +73,81 @@ struct WgcCapture::Impl {
     winrt_wgc::GraphicsCaptureSession session{nullptr};
     winrt::event_token frameArrivedToken{};
 
-    // Shared GPU texture + fence (D3D11 producer -> D3D12 consumer, zero CPU copy).
+    struct Slot {
+        ComPtr<ID3D11Texture2D> texture11;
+        ComPtr<ID3D12Resource> texture12;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t produced = 0;
+        uint64_t consumed = 0;
+        uint64_t number = 0;
+        double timestamp = 0.0;
+    };
+
     std::mutex mu;
-    ComPtr<ID3D11Texture2D> sharedTex11;
-    ComPtr<ID3D12Resource> sharedTex12;
-    HANDLE sharedTexHandle = nullptr;
+    std::array<Slot, 3> slots;
+    Slot* latest = nullptr;
+    Slot* acquired = nullptr;
     ComPtr<ID3D11Fence> sharedFence11;
     ComPtr<ID3D12Fence> sharedFence12;
-    HANDLE sharedFenceHandle = nullptr;
-    uint64_t fenceValue = 0;
-
-    uint32_t texW = 0;
-    uint32_t texH = 0;
+    ComPtr<ID3D12Fence> consumerFence;
+    uint64_t producerValue = 0;
+    uint64_t consumerValue = 0;
+    uint64_t waitedProducerValue = 0;
+    bool failed = false;
+    bool stopping = false;
+    bool dirtyReports = false;
+    bool previousPublished = false;
+    bool zeroInterval = false;
+    winrt_dx::DirectXPixelFormat pixelFormat = winrt_dx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    std::atomic<uint64_t> staticFrames{0};
+    winrt::Windows::Graphics::SizeInt32 poolSize{};
     std::atomic<uint64_t> capturedFrames{0};
-    uint64_t lastConsumedFrame = 0;
-    uint64_t lastWaitedFence = 0;
     std::atomic<double> lastFrameTimeSec{0.0};
 
-    void releaseShared()
+    bool ensureSharedTexture(Slot& slot, uint32_t w, uint32_t h)
     {
-        sharedTex12.Reset();
-        sharedTex11.Reset();
-        if (sharedTexHandle) {
-            CloseHandle(sharedTexHandle);
-            sharedTexHandle = nullptr;
-        }
-        texW = texH = 0;
-    }
-
-    bool ensureSharedTexture(uint32_t w, uint32_t h)
-    {
-        if (sharedTex11 && sharedTex12 && texW == w && texH == h) {
+        if (slot.texture12 && slot.width == w && slot.height == h) {
             return true;
         }
-        releaseShared();
 
         D3D11_TEXTURE2D_DESC td{};
         td.Width = w;
         td.Height = h;
         td.MipLevels = 1;
         td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.Format = static_cast<DXGI_FORMAT>(pixelFormat);
         td.SampleDesc = {1, 0};
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         td.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
 
-        if (FAILED(d3d11Device->CreateTexture2D(&td, nullptr, &sharedTex11))) {
+        Slot replacement;
+        ComPtr<IDXGIResource1> resource;
+        HANDLE handle = nullptr;
+        if (FAILED(d3d11Device->CreateTexture2D(&td, nullptr, &replacement.texture11)) ||
+            FAILED(replacement.texture11.As(&resource)) ||
+            FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &handle))) {
             return false;
         }
-        ComPtr<IDXGIResource1> res1;
-        if (FAILED(sharedTex11.As(&res1))) {
-            releaseShared();
+        const HRESULT opened = d3d12Device->OpenSharedHandle(handle, IID_PPV_ARGS(&replacement.texture12));
+        CloseHandle(handle);
+        if (FAILED(opened)) {
             return false;
         }
-        if (FAILED(res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &sharedTexHandle))) {
-            releaseShared();
-            return false;
-        }
-        if (FAILED(d3d12Device->OpenSharedHandle(sharedTexHandle, IID_PPV_ARGS(&sharedTex12)))) {
-            releaseShared();
-            return false;
-        }
-        texW = w;
-        texH = h;
+        replacement.width = w;
+        replacement.height = h;
+        slot = std::move(replacement);
         return true;
     }
 
     void onFrameArrived(winrt_wgc::Direct3D11CaptureFramePool const& sender,
                         winrt::Windows::Foundation::IInspectable const&)
     {
+        std::lock_guard lock(mu);
+        if (failed || stopping) {
+            return;
+        }
         winrt_wgc::Direct3D11CaptureFrame frame{nullptr};
         try {
             frame = sender.TryGetNextFrame();
@@ -150,10 +157,39 @@ struct WgcCapture::Impl {
         if (!frame) {
             return;
         }
+        const bool canReuse = previousPublished;
+        previousPublished = false;
         const auto sz = frame.ContentSize();
         if (sz.Width <= 0 || sz.Height <= 0) {
             return;
         }
+        if (sz.Width != poolSize.Width || sz.Height != poolSize.Height) {
+            try {
+                frame.Close();
+                sender.Recreate(winrtDevice, pixelFormat, 2, sz);
+                poolSize = sz;
+            } catch (...) {}
+            return;
+        }
+#ifdef NTDDI_WIN11_GE
+        // ReportOnly still provides a complete image. After resize or a
+        // dropped copy, refresh the baseline even for an empty region list.
+        if (dirtyReports && canReuse) {
+            try {
+                auto details = frame.try_as<winrt_wgc::IDirect3D11CaptureFrame2>();
+                if (details && details.DirtyRegionMode() == winrt_wgc::GraphicsCaptureDirtyRegionMode::ReportOnly) {
+                    auto regions = details.DirtyRegions();
+                    if (regions && regions.Size() == 0) {
+                        previousPublished = true;
+                        ++staticFrames;
+                        return;
+                    }
+                }
+            } catch (const winrt::hresult_error&) { dirtyReports = false; }
+        }
+#else
+        (void)canReuse;
+#endif
         ComPtr<ID3D11Texture2D> srcTex;
         try {
             auto access = frame.Surface().as<::Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess>();
@@ -164,17 +200,39 @@ struct WgcCapture::Impl {
             return;
         }
 
-        std::lock_guard<std::mutex> lock(mu);
-        if (!ensureSharedTexture(static_cast<uint32_t>(sz.Width), static_cast<uint32_t>(sz.Height))) {
+        const uint64_t produced = sharedFence11->GetCompletedValue();
+        const uint64_t consumed = consumerFence->GetCompletedValue();
+        if (produced == UINT64_MAX || consumed == UINT64_MAX) {
+            failed = true;
             return;
         }
+        Slot* writable = nullptr;
+        for (auto& slot : slots) {
+            if (&slot != latest && &slot != acquired && slot.produced <= produced && slot.consumed <= consumed) {
+                writable = &slot;
+                break;
+            }
+        }
+        if (!writable || !ensureSharedTexture(*writable, static_cast<uint32_t>(sz.Width),
+                                              static_cast<uint32_t>(sz.Height))) {
+            return;
+        }
+
+        const auto captureTime = frame.SystemRelativeTime();
+        const double timestamp = static_cast<double>(captureTime.count()) * 1e-7;
         D3D11_BOX box{0, 0, 0, static_cast<UINT>(sz.Width), static_cast<UINT>(sz.Height), 1};
-        d3d11Context->CopySubresourceRegion(sharedTex11.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
-        const uint64_t nextFence = ++fenceValue;
-        d3d11Context4->Signal(sharedFence11.Get(), nextFence);
+        d3d11Context->CopySubresourceRegion(writable->texture11.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
+        if (FAILED(d3d11Context4->Signal(sharedFence11.Get(), ++producerValue))) {
+            failed = true;
+            return;
+        }
         d3d11Context->Flush();
-        lastFrameTimeSec.store(MouseTracker::nowSeconds(), std::memory_order_relaxed);
-        capturedFrames.fetch_add(1, std::memory_order_release);
+        writable->produced = producerValue;
+        writable->timestamp = timestamp;
+        writable->number = capturedFrames.fetch_add(1, std::memory_order_relaxed) + 1;
+        lastFrameTimeSec.store(timestamp, std::memory_order_relaxed);
+        latest = writable;
+        previousPublished = true;
     }
 };
 
@@ -183,7 +241,7 @@ WgcCapture::~WgcCapture()
     stop();
 }
 
-bool WgcCapture::start(HWND targetHwnd, ID3D12Device* d3d12Device, LUID d3d12AdapterLuid)
+bool WgcCapture::start(HWND targetHwnd, ID3D12Device* d3d12Device, LUID d3d12AdapterLuid, bool scRgb)
 {
     stop();
     if (!targetHwnd || !d3d12Device) {
@@ -195,7 +253,8 @@ bool WgcCapture::start(HWND targetHwnd, ID3D12Device* d3d12Device, LUID d3d12Ada
         return false;
     }
 
-    auto impl = std::make_unique<Impl>();
+    auto impl = std::make_shared<Impl>();
+    if (scRgb) impl->pixelFormat = winrt_dx::DirectXPixelFormat::R16G16B16A16Float;
     impl->d3d12Device = d3d12Device;
 
     // Pick the exact DXGI adapter matching our D3D12 device LUID (critical on dual-GPU laptops).
@@ -233,11 +292,17 @@ bool WgcCapture::start(HWND targetHwnd, ID3D12Device* d3d12Device, LUID d3d12Ada
         return false;
     }
 
+    HANDLE fenceHandle = nullptr;
     if (FAILED(impl->d3d11Device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&impl->sharedFence11))) ||
-        FAILED(impl->sharedFence11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &impl->sharedFenceHandle)) ||
-        FAILED(impl->d3d12Device->OpenSharedHandle(impl->sharedFenceHandle, IID_PPV_ARGS(&impl->sharedFence12)))) {
-        lastError_ = "Failed to create shared D3D11/D3D12 GPU fence";
-        if (impl->sharedFenceHandle) CloseHandle(impl->sharedFenceHandle);
+        FAILED(impl->sharedFence11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fenceHandle))) {
+        lastError_ = "Failed to create shared D3D11 GPU fence";
+        return false;
+    }
+    const HRESULT opened = d3d12Device->OpenSharedHandle(fenceHandle, IID_PPV_ARGS(&impl->sharedFence12));
+    CloseHandle(fenceHandle);
+    if (FAILED(opened) ||
+        FAILED(d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&impl->consumerFence)))) {
+        lastError_ = "Failed to create D3D12 capture fences";
         return false;
     }
 
@@ -264,84 +329,135 @@ bool WgcCapture::start(HWND targetHwnd, ID3D12Device* d3d12Device, LUID d3d12Ada
         }
         impl->framePool = winrt_wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(
             impl->winrtDevice,
-            winrt_dx::DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            impl->pixelFormat,
             2,
             sz);
-        impl->frameArrivedToken = impl->framePool.FrameArrived({impl.get(), &Impl::onFrameArrived});
+        impl->poolSize = sz;
+        impl->frameArrivedToken = impl->framePool.FrameArrived(
+            [weak = std::weak_ptr<Impl>(impl)](const auto& sender, const auto& args) {
+                if (auto state = weak.lock()) {
+                    state->onFrameArrived(sender, args);
+                }
+            });
         impl->session = impl->framePool.CreateCaptureSession(impl->item);
         // Best-effort borderless/cursor suppression on Windows 11+.
         try { impl->session.IsBorderRequired(false); } catch (...) {}
         try { impl->session.IsCursorCaptureEnabled(false); } catch (...) {}
+#ifdef NTDDI_WIN11_GE
+        try {
+            if (auto fast = impl->session.try_as<winrt_wgc::IGraphicsCaptureSession5>()) {
+                fast.MinUpdateInterval(winrt::Windows::Foundation::TimeSpan{0});
+                impl->zeroInterval = fast.MinUpdateInterval().count() == 0;
+            }
+        } catch (const winrt::hresult_error&) {}
+        try {
+            if (auto dirty = impl->session.try_as<winrt_wgc::IGraphicsCaptureSession4>()) {
+                dirty.DirtyRegionMode(winrt_wgc::GraphicsCaptureDirtyRegionMode::ReportOnly);
+                impl->dirtyReports = true;
+            }
+        } catch (const winrt::hresult_error&) {}
+#endif
         impl->session.StartCapture();
     } catch (const winrt::hresult_error& e) {
         lastError_ = winrt::to_string(e.message());
-        if (impl->sharedFenceHandle) CloseHandle(impl->sharedFenceHandle);
         return false;
     }
 
-    impl_ = impl.release();
+    impl_ = std::move(impl);
     lastError_.clear();
     return true;
 }
 
 void WgcCapture::stop()
 {
-    if (!impl_) {
+    auto impl = std::move(impl_);
+    if (!impl) {
         return;
     }
-    if (impl_->framePool) {
-        try { impl_->framePool.FrameArrived(impl_->frameArrivedToken); } catch (...) {}
+    {
+        std::lock_guard lock(impl->mu);
+        impl->stopping = true;
     }
-    if (impl_->session) {
-        try { impl_->session.Close(); } catch (...) {}
-        impl_->session = nullptr;
+    if (impl->framePool) {
+        try { impl->framePool.FrameArrived(impl->frameArrivedToken); } catch (...) {}
     }
-    if (impl_->framePool) {
-        try { impl_->framePool.Close(); } catch (...) {}
-        impl_->framePool = nullptr;
+    if (impl->session) {
+        try { impl->session.Close(); } catch (...) {}
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    impl_->releaseShared();
-    impl_->sharedFence12.Reset();
-    impl_->sharedFence11.Reset();
-    if (impl_->sharedFenceHandle) {
-        CloseHandle(impl_->sharedFenceHandle);
-        impl_->sharedFenceHandle = nullptr;
+    if (impl->framePool) {
+        try { impl->framePool.Close(); } catch (...) {}
     }
-    delete impl_;
-    impl_ = nullptr;
+    if (impl->consumerFence->GetCompletedValue() < impl->consumerValue) {
+        impl->consumerFence->SetEventOnCompletion(impl->consumerValue, nullptr);
+    }
 }
 
-bool WgcCapture::acquireLatestFrame(ID3D12CommandQueue* d3d12Queue,
-                                    ID3D12Resource** outResource,
-                                    uint32_t* outWidth,
-                                    uint32_t* outHeight,
-                                    uint64_t* outFrameNumber)
+bool WgcCapture::acquireLatestFrame(ID3D12CommandQueue* queue, ID3D12Resource** resource,
+                                    uint32_t* width, uint32_t* height, uint64_t* frameNumber,
+                                    double* captureTimeSec)
 {
-    if (!impl_ || !d3d12Queue || !outResource || !outWidth || !outHeight) {
+    if (!impl_ || !queue || !resource || !width || !height) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(impl_->mu);
-    if (!impl_->sharedTex12 || impl_->fenceValue == 0) {
+    std::lock_guard lock(impl_->mu);
+    auto* slot = impl_->latest;
+    if (!slot || impl_->acquired || impl_->failed) {
         return false;
     }
-    if (impl_->fenceValue != impl_->lastWaitedFence) {
-        d3d12Queue->Wait(impl_->sharedFence12.Get(), impl_->fenceValue);
-        impl_->lastWaitedFence = impl_->fenceValue;
+    if (slot->produced != impl_->waitedProducerValue) {
+        if (FAILED(queue->Wait(impl_->sharedFence12.Get(), slot->produced))) {
+            impl_->failed = true;
+            return false;
+        }
+        impl_->waitedProducerValue = slot->produced;
     }
-    *outResource = impl_->sharedTex12.Get();
-    *outWidth = impl_->texW;
-    *outHeight = impl_->texH;
-    if (outFrameNumber) {
-        *outFrameNumber = impl_->capturedFrames.load(std::memory_order_acquire);
+    impl_->acquired = slot;
+    *resource = slot->texture12.Get();
+    *width = slot->width;
+    *height = slot->height;
+    if (frameNumber) {
+        *frameNumber = slot->number;
     }
-    impl_->lastConsumedFrame = *outFrameNumber;
+    if (captureTimeSec) {
+        *captureTimeSec = slot->timestamp;
+    }
     return true;
 }
 
-uint32_t WgcCapture::width() const { return impl_ ? impl_->texW : 0u; }
-uint32_t WgcCapture::height() const { return impl_ ? impl_->texH : 0u; }
+bool WgcCapture::releaseFrame(ID3D12CommandQueue* queue, bool submitted)
+{
+    std::lock_guard lock(impl_->mu);
+    auto* slot = impl_->acquired;
+    if (submitted) {
+        const uint64_t value = impl_->consumerValue + 1;
+        if (FAILED(queue->Signal(impl_->consumerFence.Get(), value))) {
+            impl_->failed = true;
+            return false;
+        }
+        impl_->consumerValue = slot->consumed = value;
+    }
+    impl_->acquired = nullptr;
+    return true;
+}
+
+uint32_t WgcCapture::width() const
+{
+    if (!impl_) return 0;
+    std::lock_guard lock(impl_->mu);
+    return impl_->latest ? impl_->latest->width : 0;
+}
+
+uint32_t WgcCapture::height() const
+{
+    if (!impl_) return 0;
+    std::lock_guard lock(impl_->mu);
+    return impl_->latest ? impl_->latest->height : 0;
+}
+
 uint64_t WgcCapture::capturedFrames() const { return impl_ ? impl_->capturedFrames.load(std::memory_order_relaxed) : 0ull; }
 double WgcCapture::lastFrameTimeSec() const { return impl_ ? impl_->lastFrameTimeSec.load(std::memory_order_relaxed) : 0.0; }
+
+bool WgcCapture::zeroInterval() const { return impl_ && impl_->zeroInterval; }
+uint64_t WgcCapture::staticFrames() const { return impl_ ? impl_->staticFrames.load() : 0; }
 
 } // namespace rot_overlay

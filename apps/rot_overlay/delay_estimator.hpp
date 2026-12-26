@@ -53,6 +53,7 @@ private:
     double prevTime_ = 0.0;
     std::array<float, kGridPixels> prevLuma_{};
     std::deque<MotionEvent> events_;
+    MouseTracker::History mouseHistory_;
     DelayEstimate current_{};
     uint32_t framesSinceSolve_ = 0;
 };

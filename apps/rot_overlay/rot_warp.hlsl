@@ -22,6 +22,7 @@ cbuffer RotWarpCB : register(b0) {
 
 static const uint FLAG_PASSTHROUGH  = 1u;
 static const uint FLAG_CLAMP_BORDER = 2u;
+#include "static_hud.hlsli"
 
 [numthreads(8, 8, 1)]
 void main(uint3 tid : SV_DispatchThreadID)
@@ -75,5 +76,5 @@ void main(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    rw_Out[px] = t_Frame.SampleLevel(s_Linear, saturate(srcUv), 0.0);
+    rw_Out[px] = sampleWarped(saturate(srcUv), px);
 }

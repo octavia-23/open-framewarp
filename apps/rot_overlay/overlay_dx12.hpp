@@ -18,6 +18,7 @@ struct OverlaySettings {
     uint32_t hudBottomPx = 0;       // optional bottom HUD lock strip in pixels
     bool clampBorder = true;        // true = edge clamp, false = black out-of-bounds
     bool enabled = true;
+    bool staticHud = false;
 };
 
 struct RotWarpConstants {
@@ -44,14 +45,17 @@ public:
     RotOverlayDx12& operator=(const RotOverlayDx12&) = delete;
 
     // Initializes D3D12 device, compute pipeline, and (if hwnd != nullptr) flip-model swapchain.
-    bool init(HWND hwnd, uint32_t width, uint32_t height, bool preferLowPower = false, bool preferDirectRtv = true);
+    bool init(HWND hwnd, uint32_t width, uint32_t height, bool preferLowPower = false,
+              bool preferDirectRtv = true, bool scRgb = false);
     void shutdown();
 
     bool resizeSwapchain(uint32_t width, uint32_t height);
-    void waitGpu();
+    bool waitGpu(DWORD timeoutMs = INFINITE);
+    bool waitForFrame();
 
     // Renders one pure-rotation warp pass from `src` (in `srcState`) into the swapchain backbuffer
-    // and presents immediately (tearing-allowed when supported).
+    // and presents immediately (tearing-allowed when supported). Call waitForFrame first.
+    // Returns true once commands have been submitted and source retirement is required.
     // When `runLumaProbe` is true, also dispatches the 64x36 box-averaged luma probe into a readback
     // buffer; callers can poll `pollLumaProbe()` asynchronously without stalling.
     bool renderAndPresent(ID3D12Resource* src,
@@ -66,6 +70,8 @@ public:
 
     // Non-blocking poll for a completed 64x36 luma probe buffer (2,304 floats).
     bool pollLumaProbe(float outLuma[64 * 36], double& outCaptureTimeSec);
+    bool latestPresentId(uint32_t& id) const;
+    bool readDisplayTiming(uint32_t& id, double& timeSec) const;
 
     // Offscreen GPU test entrypoint used by --selftest.
     bool runOffscreenTest(uint32_t width, uint32_t height,
@@ -74,18 +80,27 @@ public:
                           const OverlaySettings& cfg,
                           bool passthrough,
                           uint8_t* outBgra,
-                          double* outGpuMs = nullptr);
+                          double* outGpuMs = nullptr,
+                          bool useGraphics = false, double captureTimeSec = 0);
 
     ID3D12Device* device() const { return device_.Get(); }
     ID3D12CommandQueue* queue() const { return queue_.Get(); }
     LUID adapterLuid() const { return adapterLuid_; }
     const std::wstring& adapterName() const { return adapterName_; }
     bool directRtv() const { return directRtv_; }
+    bool submissionFailed() const { return submissionFailed_; }
     const std::string& lastError() const { return lastError_; }
 
 private:
     bool createPipeline();
     bool ensureWorkTexture(uint32_t w, uint32_t h);
+    bool prepareHistory(ID3D12Resource* source, D3D12_CPU_DESCRIPTOR_HANDLE srv,
+                        const D3D12_SHADER_RESOURCE_VIEW_DESC& view, RotWarpConstants& constants,
+                        bool enabled, double timestamp);
+    void copyHistory(ID3D12Resource* source, D3D12_RESOURCE_STATES state);
+    Microsoft::WRL::ComPtr<ID3D12Resource> history_[3];
+    unsigned historyCount_ = 0, historySlot_ = 0;
+    double historyTime_ = 0;
     RotWarpConstants buildConstants(uint32_t w, uint32_t h, const AngleDelta& delta,
                                     const OverlaySettings& cfg, bool passthrough) const;
 
@@ -96,8 +111,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<IDXGISwapChain4> swapchain_;
     HANDLE waitable_ = nullptr;
+    bool hasPresentCredit_ = false;
+    bool submissionFailed_ = false;
     bool allowTearing_ = false;
     bool directRtv_ = false;
+    DXGI_FORMAT outputFormat_ = DXGI_FORMAT_B8G8R8A8_UNORM;
     LUID adapterLuid_{};
     std::wstring adapterName_;
 
@@ -134,11 +152,9 @@ private:
     uint32_t workH_ = 0;
 
     // Cached per-slot descriptor keys to avoid CreateSRV/CreateUAV every frame.
-    const ID3D12Resource* cachedSrc_[kFrames] = {};
+    Microsoft::WRL::ComPtr<ID3D12Resource> cachedSrc_[kFrames];
     DXGI_FORMAT cachedSrcFmt_[kFrames] = {};
     const ID3D12Resource* cachedOut_[kFrames] = {};
-    const ID3D12Resource* cachedProbeSrc_[kFrames] = {};
-    DXGI_FORMAT cachedProbeFmt_[kFrames] = {};
     bool cachedProbeUav_[kFrames] = {};
 
     uint32_t scW_ = 0;

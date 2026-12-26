@@ -187,6 +187,13 @@ DelayEstimate DelayEstimator::update(double captureTimeSec,
     framesSinceSolve_ = 0;
 
     // Cross-correlate observed camera shifts against timestamped raw mouse history over [0, 220] ms.
+    mouse.snapshotHistory(mouseHistory_);
+    const auto firstEvent = std::find_if(events_.begin(), events_.end(), [&](const MotionEvent& event) {
+        return mouseHistory_.coversStart(event.tPrev - kMaxDelayMs * 0.001);
+    });
+    if (events_.end() - firstEvent < 6) {
+        return current_;
+    }
     const int steps = static_cast<int>(kMaxDelayMs / kStepMs);
     double bestScore = -1.0;
     double bestDelayMs = current_.delayMs;
@@ -199,8 +206,9 @@ DelayEstimate DelayEstimator::update(double captureTimeSec,
         double imgNorm = 0.0;
         double mouseNorm = 0.0;
         double errSum = 0.0;
-        for (const auto& ev : events_) {
-            const AngleDelta md = mouse.queryDeltaBetween(ev.tPrev - dSec, ev.tCurr - dSec);
+        for (auto it = firstEvent; it != events_.end(); ++it) {
+            const auto& ev = *it;
+            const AngleDelta md = mouseHistory_.queryDeltaBetween(ev.tPrev - dSec, ev.tCurr - dSec);
             dot += md.yawRad * ev.yawImgRad + md.pitchRad * ev.pitchImgRad;
             imgNorm += ev.yawImgRad * ev.yawImgRad + ev.pitchImgRad * ev.pitchImgRad;
             mouseNorm += md.yawRad * md.yawRad + md.pitchRad * md.pitchRad;
