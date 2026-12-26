@@ -1,0 +1,36 @@
+id: org.freedesktop.Platform.VulkanLayer.openreflex
+runtime: org.freedesktop.Platform
+sdk: org.freedesktop.Sdk
+runtime-version: '25.08'
+branch: '25.08'
+build-extension: true
+build-options:
+  prefix: /usr/lib/extensions/vulkan/openreflex
+modules:
+  - name: open-reflex
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DOPEN_REFLEX_BUILD_LAYER=ON
+      - -DOPEN_REFLEX_BUILD_TESTS=OFF
+      - -DOPEN_REFLEX_BUILD_DX12=OFF
+      - -DOPEN_REFLEX_BUILD_VULKAN=OFF
+      - -DOPEN_REFLEX_VKROOTS_DIR=/run/build/open-reflex/vkroots
+      - -DOPEN_REFLEX_LAYER_HEADERS=/run/build/open-reflex/headers/include
+    sources:
+      - type: dir
+        path: ../..
+        skip:
+          - .git
+          - build
+          - refs
+          - reflex 2 dll
+          - CHECKPOINT.md
+      - type: git
+        url: https://github.com/Joshua-Ashton/vkroots.git
+        commit: 20733b938267dcac60f6ac105dbb757f9cc8df9c
+        dest: vkroots
+      - type: git
+        url: https://github.com/KhronosGroup/Vulkan-Headers.git
+        commit: 8864cdc896bbc2a9b6eb36b3218fc9ef57908d77
+        dest: headers

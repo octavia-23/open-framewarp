@@ -1,0 +1,13 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_OPEN_REFLEX",
+    "type": "GLOBAL",
+    "library_path": ".$<IF:$<PLATFORM_ID:Windows>,\\,/>$<TARGET_FILE_NAME:VkLayer_open_reflex>",
+    "api_version": "1.4.0",
+    "implementation_version": "1",
+    "description": "Open Reflex presentation feedback and acquire pacing",
+    "enable_environment": { "ENABLE_OPEN_REFLEX": "1" },
+    "disable_environment": { "DISABLE_OPEN_REFLEX": "1" }
+  }
+}

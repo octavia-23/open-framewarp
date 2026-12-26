@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="addon">
+  <id>org.freedesktop.Platform.VulkanLayer.openreflex</id>
+  <extends>org.freedesktop.Platform</extends>
+  <name>Open Reflex</name>
+  <summary>Opt-in Vulkan presentation feedback and acquire pacing layer</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Open Reflex (VK_LAYER_OPEN_REFLEX) is an opt-in Vulkan implicit layer that
+      provides per-swapchain acquire pacing and presentation timing feedback via
+      VK_EXT_present_timing or VK_GOOGLE_DISPLAY_TIMING when enabled through
+      environment variables.
+    </p>
+  </description>
+</component>
