@@ -226,73 +226,68 @@ float relativeRotationDegrees(const Mat4& targetWorldToView,
         return 180.0f;
     }
     const Mat4d rel = mulD(invTargetV, renderedV);
+    const double len = std::hypot(rel[6] - rel[9], rel[8] - rel[2], rel[1] - rel[4]);
     const double trace = rel[0] + rel[5] + rel[10];
-    const double cosTheta = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
-    return static_cast<float>(std::acos(cosTheta) * (180.0 / kPi));
+    return static_cast<float>(std::atan2(len, trace - 1.0) * (180.0 / kPi));
 }
 
-CameraState predictCamera(const CameraState& prev,
-                          const CameraState& curr,
-                          float alpha,
-                          float maxAngleDeg,
-                          float maxTranslation)
+static CameraState extrapolatePrecomputed(const Mat4d& currV,
+                                          const Mat4d& invCurrV,
+                                          const Mat4d& invPrevV,
+                                          const Mat4d& rel,
+                                          double skewLen,
+                                          double rawAngle,
+                                          const Mat4& viewToClip,
+                                          float alpha,
+                                          float angularAlpha,
+                                          float maxAngleDeg,
+                                          float maxTranslation)
 {
-    CameraState pred = curr;
+    CameraState pred{};
+    pred.viewToClip = viewToClip;
     if (!std::isfinite(alpha) || alpha <= 0.0f) {
+        pred.worldToView = toFloat(currV);
         return pred;
     }
 
-    const Mat4d prevV = toDouble(prev.worldToView);
-    const Mat4d currV = toDouble(curr.worldToView);
-    Mat4d invPrevV{};
-    if (!invertD(prevV, invPrevV)) {
-        return pred;
-    }
-
-    // Relative rotation delta in view space: dR = prevR^T * currR
-    const Mat4d rel = mulD(invPrevV, currV);
-    const double trace = rel[0] + rel[5] + rel[10];
-    const double cosTheta = std::clamp((trace - 1.0) * 0.5, -1.0, 1.0);
-    const double rawAngle = std::acos(cosTheta);
-    const double maxAngleRad = static_cast<double>(std::max(0.0f, maxAngleDeg)) * (kPi / 180.0);
-    double predAngle = std::min(rawAngle * static_cast<double>(alpha), maxAngleRad);
+    const double angAlpha = (std::isfinite(angularAlpha) && angularAlpha > 0.0f)
+                                ? static_cast<double>(angularAlpha)
+                                : 0.0;
+    const double maxAngleRad = std::isfinite(maxAngleDeg)
+                                   ? static_cast<double>(std::max(0.0f, maxAngleDeg)) * (kPi / 180.0)
+                                   : (maxAngleDeg > 0.0f ? kPi : 0.0);
+    const double predAngle = std::min(rawAngle * angAlpha, maxAngleRad);
 
     std::array<double, 9> stepR = {
         1.0, 0.0, 0.0,
         0.0, 1.0, 0.0,
         0.0, 0.0, 1.0
     };
-    if (rawAngle > 1e-6 && predAngle > 1e-8) {
-        double ax = rel[6] - rel[9];
-        double ay = rel[8] - rel[2];
-        double az = rel[1] - rel[4];
-        const double len = std::sqrt(ax * ax + ay * ay + az * az);
-        if (len > 1e-8) {
-            ax /= len;
-            ay /= len;
-            az /= len;
-            stepR = axisAngleToMat3(ax, ay, az, predAngle);
-        }
+    if (rawAngle > 1e-6 && predAngle > 1e-8 && skewLen > 1e-8) {
+        const double ax = (rel[6] - rel[9]) / skewLen;
+        const double ay = (rel[8] - rel[2]) / skewLen;
+        const double az = (rel[1] - rel[4]) / skewLen;
+        stepR = axisAngleToMat3(ax, ay, az, predAngle);
     }
 
     // Extrapolate camera position in WORLD space so rotating far from origin never
     // gets misinterpreted as a huge view-space translation (-C * R).
-    Mat4d invCurrV{};
-    if (!invertD(currV, invCurrV)) {
-        return pred;
-    }
     const double prevCx = invPrevV[12], prevCy = invPrevV[13], prevCz = invPrevV[14];
     const double currCx = invCurrV[12], currCy = invCurrV[13], currCz = invCurrV[14];
     double dcx = (currCx - prevCx) * static_cast<double>(alpha);
     double dcy = (currCy - prevCy) * static_cast<double>(alpha);
     double dcz = (currCz - prevCz) * static_cast<double>(alpha);
     const double shiftLen = std::sqrt(dcx * dcx + dcy * dcy + dcz * dcz);
-    const double maxShift = static_cast<double>(std::max(0.0f, maxTranslation));
-    if (shiftLen > maxShift && shiftLen > 1e-9) {
-        const double scale = maxShift / shiftLen;
-        dcx *= scale;
-        dcy *= scale;
-        dcz *= scale;
+    if (std::isfinite(maxTranslation)) {
+        const double maxShift = static_cast<double>(std::max(0.0f, maxTranslation));
+        if (shiftLen > maxShift && shiftLen > 1e-9) {
+            const double scale = maxShift / shiftLen;
+            dcx *= scale;
+            dcy *= scale;
+            dcz *= scale;
+        }
+    } else if (!(maxTranslation > 0.0f)) {
+        dcx = dcy = dcz = 0.0;
     }
     const double predCx = currCx + dcx;
     const double predCy = currCy + dcy;
@@ -318,6 +313,106 @@ CameraState predictCamera(const CameraState& prev,
 
     pred.worldToView = toFloat(outV);
     return pred;
+}
+
+static CameraState extrapolate(const CameraState& prev,
+                               const CameraState& curr,
+                               float alpha,
+                               float angularAlpha,
+                               float maxAngleDeg,
+                               float maxTranslation)
+{
+    if (!std::isfinite(alpha) || alpha <= 0.0f) {
+        return curr;
+    }
+
+    const Mat4d prevV = toDouble(prev.worldToView);
+    const Mat4d currV = toDouble(curr.worldToView);
+    Mat4d invPrevV{};
+    Mat4d invCurrV{};
+    if (!invertD(prevV, invPrevV) || !invertD(currV, invCurrV)) {
+        return curr;
+    }
+
+    // Relative rotation delta in view space: dR = prevR^T * currR
+    const Mat4d rel = mulD(invPrevV, currV);
+    const double skewLen = std::hypot(rel[6] - rel[9], rel[8] - rel[2], rel[1] - rel[4]);
+    const double rawAngle = std::atan2(skewLen, rel[0] + rel[5] + rel[10] - 1.0);
+    return extrapolatePrecomputed(currV, invCurrV, invPrevV, rel, skewLen, rawAngle,
+                                  curr.viewToClip, alpha, angularAlpha,
+                                  maxAngleDeg, maxTranslation);
+}
+
+CameraState predictCamera(const CameraState& prev, const CameraState& curr,
+                          float alpha, float maxAngleDeg, float maxTranslation)
+{
+    return extrapolate(prev, curr, alpha, alpha, maxAngleDeg, maxTranslation);
+}
+
+double CameraPredictor::Axis::update(double sample, double dt)
+{
+    // Two-stage continuous-time adaptive exponential (One Euro prefilter into a
+    // rate-adaptive second-stage smoother). Strictly dt-invariant across frame-rate
+    // swings and guaranteed overshoot-free on flicks, stops, and reversals.
+    const auto gain = [dt](double hz) {
+        return 1.0 - std::exp(-2.0 * kPi * hz * dt);
+    };
+    derivative += gain(4.0) * ((sample - last) / dt - derivative);
+    last = sample;
+    const double absDeriv = std::abs(derivative);
+    smooth += gain(5.0 + 0.20 * absDeriv) * (sample - smooth);
+    const double residual = smooth - velocity;
+    const double blend = std::clamp((std::abs(residual) - 0.5) / 1.0, 0.0, 1.0);
+    velocity += gain(12.0 + 30.0 * blend + 0.08 * absDeriv) * residual;
+    return velocity;
+}
+
+CameraState CameraPredictor::update(const CameraState& camera, double timeSeconds,
+                                    double leadSeconds, float maxAngleDeg, float maxTranslation)
+{
+    Mat4d inverse{};
+    if (!std::isfinite(timeSeconds) || !isFinite(camera.viewToClip) ||
+        !invertD(toDouble(camera.worldToView), inverse)) {
+        reset();
+        return camera;
+    }
+    const double dt = timeSeconds - time_;
+    const Mat4d prevInverse = prevInverse_;
+    const bool restart = !valid_ || dt < 0.0001 || dt > 0.1;
+    prevInverse_ = inverse;
+    time_ = timeSeconds;
+    valid_ = true;
+    if (restart) {
+        for (auto& axis : axes_) axis = {};
+        return camera;
+    }
+
+    // Relative rotation delta in view space: dR = prevR^T * currR = invPrevV * currV.
+    const Mat4d currV = toDouble(camera.worldToView);
+    const Mat4d rel = mulD(prevInverse, currV);
+    const double skew[] = {rel[6] - rel[9], rel[8] - rel[2], rel[1] - rel[4]};
+    const double length = std::hypot(skew[0], skew[1], skew[2]);
+    const double angle = std::atan2(length, rel[0] + rel[5] + rel[10] - 1.0);
+    if (angle > kPi / 4) {
+        for (auto& axis : axes_) axis = {};
+        return camera;
+    }
+    double along = 0.0;
+    const double speed = angle / dt;
+    for (int i = 0; i < 3; ++i) {
+        const double direction = length > 1e-9 ? skew[i] / length : 0.0;
+        along += direction * axes_[i].update(direction * speed, dt);
+    }
+    if (!std::isfinite(leadSeconds) || leadSeconds <= 0.0) {
+        return camera;
+    }
+    // Only predict along the observed turn. Never coast through a stop,
+    // reverse the turn, or exceed the unfiltered extrapolation.
+    const double scale = speed > 1e-6 ? std::clamp(along / speed, 0.0, 1.0) : 0.0;
+    const float alpha = static_cast<float>(leadSeconds / dt);
+    return extrapolatePrecomputed(currV, inverse, prevInverse, rel, length, angle,
+                                  camera.viewToClip, alpha, static_cast<float>(alpha * scale),
+                                  maxAngleDeg, maxTranslation);
 }
 
 } // namespace open_reflex

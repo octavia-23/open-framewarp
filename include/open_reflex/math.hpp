@@ -83,4 +83,23 @@ CameraState predictCamera(const CameraState& prev,
                           float maxAngleDeg = 12.0f,
                           float maxTranslation = 2.0f);
 
+// One instance per camera. Supply monotonic seconds and reset on cuts.
+// Filters angular velocity only. World translation keeps the linear model.
+class CameraPredictor {
+public:
+    void reset() { *this = {}; }
+    CameraState update(const CameraState& camera, double timeSeconds, double leadSeconds,
+                       float maxAngleDeg = 12.0f, float maxTranslation = 2.0f);
+
+private:
+    struct Axis {
+        double last{}, derivative{}, smooth{}, velocity{};
+        double update(double sample, double dt);
+    };
+    Axis axes_[3]{};
+    std::array<double, 16> prevInverse_{};
+    double time_{};
+    bool valid_{};
+};
+
 } // namespace open_reflex
