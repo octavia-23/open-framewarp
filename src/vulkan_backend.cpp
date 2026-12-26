@@ -47,6 +47,7 @@ bool VulkanFrameWarp::loadFunctions(PFN_vkGetDeviceProcAddr gdpa)
            load(fn_.cmdBindDescriptorSets, "vkCmdBindDescriptorSets") &&
            load(fn_.cmdDispatch, "vkCmdDispatch") &&
            load(fn_.cmdFillBuffer, "vkCmdFillBuffer") &&
+           load(fn_.cmdCopyBuffer, "vkCmdCopyBuffer") &&
            load(fn_.cmdPipelineBarrier, "vkCmdPipelineBarrier");
 }
 
@@ -85,8 +86,8 @@ bool VulkanFrameWarp::createSamplersAndLayout()
         return false;
     }
 
-    VkDescriptorSetLayoutBinding bindings[10] = {};
-    for (uint32_t i = 0; i < 5; ++i) {
+    VkDescriptorSetLayoutBinding bindings[12] = {};
+    for (uint32_t i : {0u, 1u, 2u, 3u, 4u, 10u, 11u}) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         bindings[i].descriptorCount = 1;
@@ -114,7 +115,7 @@ bool VulkanFrameWarp::createSamplersAndLayout()
     bindings[9].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
     VkDescriptorSetLayoutCreateInfo dslInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dslInfo.bindingCount = 10;
+    dslInfo.bindingCount = 12;
     dslInfo.pBindings = bindings;
     if (fn_.createDescriptorSetLayout(device_, &dslInfo, nullptr, &setLayout_) != VK_SUCCESS) {
         lastError_ = "vkCreateDescriptorSetLayout failed";
@@ -196,7 +197,7 @@ bool VulkanFrameWarp::createPipelines(const VulkanWarpCreateInfo& info)
 bool VulkanFrameWarp::createDescriptorPoolAndSet()
 {
     VkDescriptorPoolSize poolSizes[5] = {
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5 * kFrameRingSize},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7 * kFrameRingSize},
         {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * kFrameRingSize},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1 * kFrameRingSize},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1 * kFrameRingSize},
@@ -236,8 +237,20 @@ bool VulkanFrameWarp::init(const VulkanWarpCreateInfo& info)
         lastError_ = "Invalid VulkanWarpCreateInfo arguments (max supported 8192x8192)";
         return false;
     }
+    if (info.outputFormat != VK_FORMAT_R16G16B16A16_SFLOAT &&
+        info.outputFormat != VK_FORMAT_R8G8B8A8_UNORM &&
+        info.outputFormat != VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+        info.outputFormat != VK_FORMAT_B8G8R8A8_UNORM) {
+        lastError_ = "Output format has no matching Vulkan warp shader variant";
+        return false;
+    }
+    if (info.outputFormat == VK_FORMAT_B8G8R8A8_UNORM && !info.allowFormatlessBgra8) {
+        lastError_ = "BGRA8 warp output requires formatless storage writes for the device and format";
+        return false;
+    }
 
     device_ = info.device;
+    outputFormat_ = info.outputFormat;
     maxWidth_ = info.maxWidth;
     maxHeight_ = info.maxHeight;
 
@@ -272,7 +285,7 @@ bool VulkanFrameWarp::init(const VulkanWarpCreateInfo& info)
     const VkDeviceSize uboTotalBytes = kUboStrideBytes * kFrameRingSize;
     VkBufferCreateInfo uboInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     uboInfo.size = uboTotalBytes;
-    uboInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    uboInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     uboInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     if (fn_.createBuffer(device_, &uboInfo, nullptr, &uboBuffer_) != VK_SUCCESS) {
         lastError_ = "vkCreateBuffer (UBO) failed";
@@ -374,6 +387,7 @@ void VulkanFrameWarp::shutdown()
     scatter32CoordPipeline_ = VK_NULL_HANDLE;
     resolve32Pipeline_ = VK_NULL_HANDLE;
     useScatter32_ = false;
+    outputFormat_ = VK_FORMAT_UNDEFINED;
     scatterGen_ = 0;
     scatterDirty_ = true;
     scatterEverUsed_ = false;
@@ -384,6 +398,7 @@ void VulkanFrameWarp::shutdown()
         slotInUse_[i] = false;
         slotTokenId_[i] = 0;
         slotIsPassthrough_[i] = false;
+        slotUsesExternalMatrix_[i] = false;
     }
     lastOutW_ = 0;
     lastOutH_ = 0;
@@ -402,15 +417,17 @@ void VulkanFrameWarp::shutdown()
 void VulkanFrameWarp::updateDescriptors(uint32_t slot, const VulkanWarpViews& views, VkDeviceSize activeScatterBytes)
 {
     VkDescriptorSet dstSet = descriptorSets_[slot];
-    VkDescriptorImageInfo imgInfos[5] = {};
-    const VkImageView srcViews[5] = {
+    VkDescriptorImageInfo imgInfos[7] = {};
+    const VkImageView srcViews[7] = {
         views.hudless,
         views.depth,
         views.backbuffer ? views.backbuffer : views.hudless,
         views.ui ? views.ui : views.hudless,
-        views.noWarpMask ? views.noWarpMask : views.hudless
+        views.noWarpMask ? views.noWarpMask : views.hudless,
+        views.historyHudless ? views.historyHudless : views.hudless,
+        views.historyDepth ? views.historyDepth : views.depth
     };
-    for (uint32_t i = 0; i < 5; ++i) {
+    for (uint32_t i = 0; i < 7; ++i) {
         imgInfos[i].imageView = srcViews[i];
         imgInfos[i].imageLayout = views.inputLayout;
     }
@@ -433,14 +450,16 @@ void VulkanFrameWarp::updateDescriptors(uint32_t slot, const VulkanWarpViews& vi
     ssboInfo.offset = 0;
     ssboInfo.range = activeScatterBytes;
 
-    VkWriteDescriptorSet writes[10] = {};
-    for (uint32_t i = 0; i < 5; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = dstSet;
-        writes[i].dstBinding = i;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        writes[i].pImageInfo = &imgInfos[i];
+    VkWriteDescriptorSet writes[12] = {};
+    const uint32_t imageBindings[] = {0, 1, 2, 3, 4, 10, 11};
+    for (uint32_t i = 0; i < 7; ++i) {
+        const uint32_t binding = imageBindings[i];
+        writes[binding].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[binding].dstSet = dstSet;
+        writes[binding].dstBinding = binding;
+        writes[binding].descriptorCount = 1;
+        writes[binding].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        writes[binding].pImageInfo = &imgInfos[i];
     }
     for (uint32_t i = 0; i < 2; ++i) {
         writes[5 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -471,7 +490,7 @@ void VulkanFrameWarp::updateDescriptors(uint32_t slot, const VulkanWarpViews& vi
     writes[9].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     writes[9].pBufferInfo = &ssboInfo;
 
-    fn_.updateDescriptorSets(device_, 10, writes, 0, nullptr);
+    fn_.updateDescriptorSets(device_, 12, writes, 0, nullptr);
 }
 
 bool VulkanFrameWarp::updateLateLatchMatrices(const WarpFrameToken& token, const WarpMatrixBuffer& matrices)
@@ -484,6 +503,10 @@ bool VulkanFrameWarp::updateLateLatchMatrices(const WarpFrameToken& token, const
     }
     if (slotIsPassthrough_[token.slot]) {
         lastError_ = "Cannot CPU late-latch a Passthrough slot";
+        return false;
+    }
+    if (slotUsesExternalMatrix_[token.slot]) {
+        lastError_ = "Cannot CPU late-latch a slot that uses a GPU matrix buffer";
         return false;
     }
     std::memcpy(uboMapped_ + kUboStrideBytes * token.slot, &matrices, sizeof(WarpMatrixBuffer));
@@ -499,6 +522,7 @@ void VulkanFrameWarp::retireFrame(const WarpFrameToken& token)
     slotInUse_[token.slot] = false;
     slotTokenId_[token.slot] = 0;
     slotIsPassthrough_[token.slot] = false;
+    slotUsesExternalMatrix_[token.slot] = false;
 }
 
 void VulkanFrameWarp::discardFrame(const WarpFrameToken& token)
@@ -514,6 +538,7 @@ void VulkanFrameWarp::discardFrame(const WarpFrameToken& token)
     slotInUse_[token.slot] = false;
     slotTokenId_[token.slot] = 0;
     slotIsPassthrough_[token.slot] = false;
+    slotUsesExternalMatrix_[token.slot] = false;
 }
 
 uint32_t VulkanFrameWarp::inFlightCount() const
@@ -535,6 +560,17 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
     *outToken = {};
     if (!ready_ || !cmd || !plan.valid || !views.hudless || !views.depth || !views.output) {
         lastError_ = "Invalid record() state or null views";
+        return false;
+    }
+    if (views.outputFormat != outputFormat_ || views.outputLayout != VK_IMAGE_LAYOUT_GENERAL) {
+        lastError_ = "Vulkan warp output must match the pipeline format and use GENERAL layout";
+        return false;
+    }
+    const bool isPassthrough = (plan.path == WarpPath::Passthrough);
+    const bool isScatter = (plan.path == WarpPath::ScatterResolve);
+    const bool usesExternalMatrix = !isPassthrough && views.matrixBuffer != VK_NULL_HANDLE;
+    if (usesExternalMatrix && (!isScatter || (views.matrixBufferOffset & 3u) != 0u)) {
+        lastError_ = "GPU late-latch requires ScatterResolve and an aligned matrix buffer offset";
         return false;
     }
     const uint32_t outW = plan.constants.outputSize[0];
@@ -567,11 +603,11 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
 
     // Upload constants (matrices can still be overwritten late via updateLateLatchMatrices(token, ...)).
     WarpConstants c = plan.constants;
+    if (!views.historyHudless || !views.historyDepth) c.flags &= ~(kWarpHasHistory | kWarpHistoryConfidence);
     if (plan.path == WarpPath::Passthrough) {
         c.targetToRendered = Mat4::identity();
         c.renderedToTarget = Mat4::identity();
     }
-    const bool isScatter = (plan.path == WarpPath::ScatterResolve);
     bool needClear = false;
     if (isScatter) {
         if (scatterDirty_ || scatterGen_ == 0 || scatterGen_ >= 63 || outW != lastOutW_ || outH != lastOutH_) {
@@ -587,21 +623,35 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
     }
     const uint64_t tokId = nextTokenId_++;
     if (nextTokenId_ == 0) nextTokenId_ = 1;
-    const bool isPassthrough = (plan.path == WarpPath::Passthrough);
     slotInUse_[slot] = true;
     slotTokenId_[slot] = tokId;
     slotIsPassthrough_[slot] = isPassthrough;
+    slotUsesExternalMatrix_[slot] = usesExternalMatrix;
     if (outToken) {
         outToken->tokenId = tokId;
         outToken->slot = slot;
         outToken->scatterGen = isScatter ? scatterGen_ : 0u;
         outToken->isScatter = isScatter;
         outToken->isPassthrough = isPassthrough;
-        outToken->usesExternalMatrix = false;
+        outToken->usesExternalMatrix = usesExternalMatrix;
         outToken->clearedScatter = needClear;
         outToken->valid = true;
     }
-    std::memcpy(uboMapped_ + kUboStrideBytes * slot, &c, sizeof(WarpConstants));
+    const VkDeviceSize uboOffset = kUboStrideBytes * slot;
+    std::memcpy(uboMapped_ + uboOffset, &c, sizeof(WarpConstants));
+    if (usesExternalMatrix) {
+        const VkBufferCopy copy{views.matrixBufferOffset, uboOffset, sizeof(WarpMatrixBuffer)};
+        fn_.cmdCopyBuffer(cmd, views.matrixBuffer, uboBuffer_, 1, &copy);
+        VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = uboBuffer_;
+        barrier.offset = uboOffset;
+        barrier.size = sizeof(WarpMatrixBuffer);
+        fn_.cmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                               0, 0, nullptr, 1, &barrier, 0, nullptr);
+    }
     updateDescriptors(slot, views, activeScatterBytes);
 
     fn_.cmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout_, 0, 1, &descriptorSets_[slot], 0, nullptr);

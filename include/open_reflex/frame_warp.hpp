@@ -2,12 +2,13 @@
 
 #include "open_reflex/math.hpp"
 #include <cstdint>
+#include <optional>
 
 namespace open_reflex {
 
 enum class WarpPath : uint32_t {
     Passthrough = 0,     // Identical camera or disabled warp: composite only
-    Gather = 1,          // Small rotation (< threshold) and center on screen: 1 pass, zero atomics
+    Gather = 1,          // Small rotation and projected displacement: 1 pass, zero atomics
     ScatterResolve = 2   // Large rotation / translation or async matrix buffer: 2 passes
 };
 
@@ -24,7 +25,7 @@ enum class CompositeMode : uint32_t {
 
 struct WarpOptions {
     float gatherMaxRotationDeg = 2.0f;
-    float gatherMaxCenterShiftNdc = 0.35f;
+    float gatherMaxCenterShiftNdc = 0.35f; // Applied to all displacement probes.
     float ditherRadiusScale = 32.0f / 2160.0f; // Relative to output width
     float noWarpThreshold = 0.0f;
     bool depthInverted = true;
@@ -37,6 +38,11 @@ struct WarpOptions {
     bool hdrOutput = false; // When true, BackbufferDelta preserves extended range (> 1.0)
 };
 
+struct ProjectionJitterNdc {
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
 struct WarpDispatchConfig {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -46,6 +52,25 @@ struct WarpDispatchConfig {
     CameraState renderedCamera;
     CameraState targetCamera;
     WarpOptions options;
+    // Set when the camera projections contain jitter and the actual color/depth
+    // resources and target output are on a stable, unjittered pixel grid.
+    // These signed NDC offsets are removed from the CPU projections.
+    ProjectionJitterNdc renderedProjectionJitter{};
+    ProjectionJitterNdc targetProjectionJitter{};
+    // Optional previous rendered frame for NeighborInpaint. Clear this on cuts,
+    // depth-convention changes, or when matching previous-frame resources are absent.
+    // Built-in temporal rejection always checks reprojected view-volume/bounds,
+    // 4-tap historyDepth consistency, and anchor color consistency against the
+    // neighboring background pixel in the current frame (rejecting color-shifted
+    // surfaces over static depth while preserving hidden disoccluded detail).
+    std::optional<CameraState> historyCamera{};
+    ProjectionJitterNdc historyProjectionJitter{};
+    // Opt-in caller-supplied per-pixel confidence (in addition to built-in depth
+    // and anchor color rejection). When true, previous HUD-less color alpha holds
+    // static-surface confidence in [0,1] (0 = moving/invalid, 1 = reliable),
+    // sampled conservatively via 4-tap min. Required to reject dynamic objects
+    // that move purely inside an occluded region while visible neighbors match.
+    bool historyConfidenceInAlpha = false;
 };
 
 // Matches the GPU constant buffer layout shared between Vulkan (std140) and DX12 (cbuffer).
@@ -64,8 +89,11 @@ struct alignas(16) WarpConstants {
     float noWarpThreshold = 0.0f;
     uint32_t scatterGen = 1u; // 1..63 monotonic generation stamp (top 6 bits of scatter keys)
     float padding[2] = {0.0f, 0.0f};
+    Mat4 renderedToHistory;
 };
-static_assert(sizeof(WarpConstants) == 192, "WarpConstants must match std140/HLSL 192-byte layout");
+static_assert(sizeof(WarpConstants) == 256, "WarpConstants must match std140/HLSL 256-byte layout");
+inline constexpr uint32_t kWarpHasHistory = 32u;
+inline constexpr uint32_t kWarpHistoryConfidence = 64u;
 
 struct WarpPlan {
     bool valid = false;

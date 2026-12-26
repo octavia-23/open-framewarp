@@ -1,4 +1,5 @@
 #include "open_reflex/vulkan_backend.hpp"
+#include "temporal_benchmark.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,6 +21,8 @@
 #       define NOMINMAX
 #   endif
 #   include <windows.h>
+#else
+#   include <dlfcn.h>
 #endif
 
 using namespace open_reflex;
@@ -302,50 +307,82 @@ double computeMae(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
-#if !defined(_WIN32)
-    std::cout << "SKIP: Dynamic vulkan-1.dll loader test is Windows-only." << std::endl;
-    return 77;
+#if defined(_WIN32)
+    const auto closeLibrary = [](void* library) { FreeLibrary(static_cast<HMODULE>(library)); };
+    const auto symbol = [](void* library, const char* name) {
+        return GetProcAddress(static_cast<HMODULE>(library), name);
+    };
+    std::unique_ptr<void, decltype(closeLibrary)> loader(LoadLibraryA("vulkan-1.dll"), closeLibrary);
 #else
-    HMODULE hVk = LoadLibraryA("vulkan-1.dll");
-    if (!hVk) {
-        std::cout << "SKIP: vulkan-1.dll not found." << std::endl;
+    const auto closeLibrary = [](void* library) { dlclose(library); };
+    const auto symbol = [](void* library, const char* name) { return dlsym(library, name); };
+#   if defined(__ANDROID__)
+    constexpr const char* libraryName = "libvulkan.so";
+#   else
+    constexpr const char* libraryName = "libvulkan.so.1";
+#   endif
+    std::unique_ptr<void, decltype(closeLibrary)> loader(dlopen(libraryName, RTLD_NOW | RTLD_LOCAL), closeLibrary);
+#endif
+    if (!loader) {
+        std::cout << "SKIP: Vulkan loader not found." << std::endl;
         return 77;
     }
 
-    auto vkCreateInstance = reinterpret_cast<PFN_vkCreateInstance>(GetProcAddress(hVk, "vkCreateInstance"));
-    auto vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(GetProcAddress(hVk, "vkDestroyInstance"));
-    auto vkEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(GetProcAddress(hVk, "vkEnumeratePhysicalDevices"));
-    auto vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(GetProcAddress(hVk, "vkGetPhysicalDeviceProperties"));
-    auto vkGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(GetProcAddress(hVk, "vkGetPhysicalDeviceQueueFamilyProperties"));
-    auto vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(GetProcAddress(hVk, "vkGetPhysicalDeviceMemoryProperties"));
-    auto vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(GetProcAddress(hVk, "vkGetPhysicalDeviceFeatures2"));
-    auto vkCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(GetProcAddress(hVk, "vkCreateDevice"));
-    auto vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(GetProcAddress(hVk, "vkGetDeviceProcAddr"));
-    if (!vkCreateInstance || !vkEnumeratePhysicalDevices || !vkCreateDevice || !vkGetDeviceProcAddr) {
-        std::cout << "SKIP: Vulkan 1.1+ entrypoints missing." << std::endl;
-        FreeLibrary(hVk);
+    const auto getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+        symbol(loader.get(), "vkGetInstanceProcAddr"));
+    if (!getInstanceProcAddr) {
+        std::cout << "SKIP: Vulkan entrypoint loader missing." << std::endl;
+        return 77;
+    }
+    const auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+        getInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance"));
+    const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    uint32_t loaderVersion = VK_API_VERSION_1_0;
+    if (!createInstance || !enumerateVersion || enumerateVersion(&loaderVersion) != VK_SUCCESS ||
+        loaderVersion < VK_API_VERSION_1_1) {
+        std::cout << "SKIP: Vulkan 1.1+ loader required." << std::endl;
         return 77;
     }
 
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    appInfo.apiVersion = VK_API_VERSION_1_2;
+    appInfo.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_2);
     VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ci.pApplicationInfo = &appInfo;
     VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS) {
+    if (createInstance(&ci, nullptr, &instance) != VK_SUCCESS) {
         std::cout << "SKIP: vkCreateInstance failed." << std::endl;
-        FreeLibrary(hVk);
         return 77;
     }
+
+    const auto instanceProc = [&](const char* name) { return getInstanceProcAddr(instance, name); };
+    const auto vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(instanceProc("vkDestroyInstance"));
+    const auto vkEnumeratePhysicalDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+        instanceProc("vkEnumeratePhysicalDevices"));
+    const auto vkGetPhysicalDeviceProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+        instanceProc("vkGetPhysicalDeviceProperties"));
+    const auto vkGetPhysicalDeviceQueueFamilyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+        instanceProc("vkGetPhysicalDeviceQueueFamilyProperties"));
+    const auto vkGetPhysicalDeviceMemoryProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+        instanceProc("vkGetPhysicalDeviceMemoryProperties"));
+    const auto vkGetPhysicalDeviceFeatures2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+        instanceProc("vkGetPhysicalDeviceFeatures2"));
+    const auto vkGetPhysicalDeviceFormatProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(
+        instanceProc("vkGetPhysicalDeviceFormatProperties"));
+    const auto vkGetPhysicalDeviceFormatProperties2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+        instanceProc("vkGetPhysicalDeviceFormatProperties2"));
+    const auto enumerateDeviceExtensions = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+        instanceProc("vkEnumerateDeviceExtensionProperties"));
+    const auto vkCreateDevice = reinterpret_cast<PFN_vkCreateDevice>(instanceProc("vkCreateDevice"));
+    const auto vkGetDeviceProcAddr = reinterpret_cast<PFN_vkGetDeviceProcAddr>(instanceProc("vkGetDeviceProcAddr"));
 
     uint32_t gpuCount = 0;
     vkEnumeratePhysicalDevices(instance, &gpuCount, nullptr);
     if (gpuCount == 0) {
         std::cout << "SKIP: No Vulkan GPUs available." << std::endl;
         vkDestroyInstance(instance, nullptr);
-        FreeLibrary(hVk);
         return 77;
     }
     std::vector<VkPhysicalDevice> gpus(gpuCount);
@@ -354,13 +391,20 @@ int main()
     VkPhysicalDevice gpu = VK_NULL_HANDLE;
     uint32_t queueFamily = UINT32_MAX;
     bool gpuHasI64Atomics = false;
+    VkBool32 extendedStorageFormats = VK_FALSE;
+    VkBool32 formatlessWrites = VK_FALSE;
     VkPhysicalDeviceProperties gpuProps{};
     for (int pass = 0; pass < 2 && !gpu; ++pass) {
         const bool requireI64 = (pass == 0);
         for (auto candidate : gpus) {
             VkPhysicalDeviceShaderAtomicInt64Features i64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES};
             VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-            feats.pNext = &i64;
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(candidate, &properties);
+            if (properties.apiVersion < VK_API_VERSION_1_1) continue;
+            if (appInfo.apiVersion >= VK_API_VERSION_1_2 && properties.apiVersion >= VK_API_VERSION_1_2) {
+                feats.pNext = &i64;
+            }
             vkGetPhysicalDeviceFeatures2(candidate, &feats);
             if (requireI64 && !i64.shaderBufferInt64Atomics) {
                 continue;
@@ -374,6 +418,8 @@ int main()
                     gpu = candidate;
                     queueFamily = q;
                     gpuHasI64Atomics = (i64.shaderBufferInt64Atomics == VK_TRUE);
+                    extendedStorageFormats = feats.features.shaderStorageImageExtendedFormats;
+                    formatlessWrites = feats.features.shaderStorageImageWriteWithoutFormat;
                     vkGetPhysicalDeviceProperties(candidate, &gpuProps);
                     break;
                 }
@@ -384,7 +430,6 @@ int main()
     if (!gpu) {
         std::cout << "SKIP: No Vulkan GPU with a compute queue." << std::endl;
         vkDestroyInstance(instance, nullptr);
-        FreeLibrary(hVk);
         return 77;
     }
 
@@ -403,12 +448,33 @@ int main()
     vk12Enable.shaderBufferInt64Atomics = gpuHasI64Atomics ? VK_TRUE : VK_FALSE;
     VkPhysicalDeviceFeatures coreFeatures{};
     coreFeatures.shaderInt64 = gpuHasI64Atomics ? VK_TRUE : VK_FALSE;
+    coreFeatures.shaderStorageImageExtendedFormats = extendedStorageFormats;
+    coreFeatures.shaderStorageImageWriteWithoutFormat = formatlessWrites;
+    uint32_t extensionCount = 0;
+    enumerateDeviceExtensions(gpu, nullptr, &extensionCount, nullptr);
+    std::vector<VkExtensionProperties> extensions(extensionCount);
+    enumerateDeviceExtensions(gpu, nullptr, &extensionCount, extensions.data());
+    constexpr auto featureFlags2Extension = VK_KHR_FORMAT_FEATURE_FLAGS_2_EXTENSION_NAME;
+    const bool hasFeatureFlags2 = std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) {
+        return std::strcmp(extension.extensionName, featureFlags2Extension) == 0;
+    });
+    bool formatlessBgra8 = false;
+    if (formatlessWrites && hasFeatureFlags2) {
+        VkFormatProperties3KHR properties3{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3_KHR};
+        VkFormatProperties2 properties2{VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &properties3};
+        vkGetPhysicalDeviceFormatProperties2(gpu, VK_FORMAT_B8G8R8A8_UNORM, &properties2);
+        constexpr auto required = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT_KHR |
+                                  VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT_KHR;
+        formatlessBgra8 = (properties3.optimalTilingFeatures & required) == required;
+    }
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = gpuHasI64Atomics ? &vk12Enable : nullptr;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.pEnabledFeatures = &coreFeatures;
+    dci.enabledExtensionCount = formatlessBgra8 ? 1u : 0u;
+    dci.ppEnabledExtensionNames = formatlessBgra8 ? &featureFlags2Extension : nullptr;
 
     VkDevice device = VK_NULL_HANDLE;
     if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) {
@@ -563,9 +629,12 @@ int main()
     makeBuf(f32Bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upMask);
     makeBuf(rgbaBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upBb);
     makeBuf(rgbaBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, readOut);
+    constexpr VkDeviceSize externalMatrixOffset = 16;
+    GpuBuffer externalMatrices{};
+    makeBuf(externalMatrixOffset + sizeof(WarpMatrixBuffer), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, externalMatrices);
 
     // Load compiled SPIR-V shaders.
-    const std::string spvDir = OPEN_REFLEX_SPV_DIR;
+    const std::string spvDir = argc > 1 ? argv[1] : OPEN_REFLEX_SPV_DIR;
     const auto gatherSpv = loadSpirv(spvDir + "/latewarp_gather.comp.spv");
     const auto scatterSpv = loadSpirv(spvDir + "/latewarp_scatter.comp.spv");
     const auto resolveSpv = loadSpirv(spvDir + "/latewarp_resolve.comp.spv");
@@ -695,7 +764,17 @@ int main()
     views.output = imgOut.view;
 
     std::vector<uint16_t> outPixels(static_cast<size_t>(kWidth) * kHeight * 4);
-    auto runWarp = [&](const WarpPlan& plan, int benchIters, double* outMs, const WarpMatrixBuffer* lateOverride = nullptr) {
+    auto runWarp = [&](const WarpPlan& plan, int benchIters, double* outMs,
+                       const WarpMatrixBuffer* lateOverride = nullptr, bool gpuLatch = false) {
+        auto frameViews = views;
+        if (gpuLatch) {
+            frameViews.matrixBuffer = externalMatrices.buffer;
+            frameViews.matrixBufferOffset = externalMatrixOffset;
+        }
+        if ((plan.constants.flags & kWarpHasHistory) != 0u) {
+            frameViews.historyHudless = imgBb.view;
+            frameViews.historyDepth = imgMask.view;
+        }
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         pBeginCmd(cmd, &bi);
         VkImageMemoryBarrier ob{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -713,12 +792,12 @@ int main()
             pWriteTS(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
             for (int i = 0; i < benchIters; ++i) {
                 WarpFrameToken tok{};
-                CHECK(warp.record(cmd, plan, views, &tok));
+                CHECK(warp.record(cmd, plan, frameViews, &tok));
                 warp.retireFrame(tok);
             }
             pWriteTS(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
         } else {
-            CHECK(warp.record(cmd, plan, views, &lastTok));
+            CHECK(warp.record(cmd, plan, frameViews, &lastTok));
         }
 
         ob.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -733,7 +812,14 @@ int main()
         pEndCmd(cmd);
 
         if (lateOverride) {
-            CHECK(warp.updateLateLatchMatrices(lastTok, *lateOverride));
+            if (gpuLatch) {
+                CHECK(lastTok.usesExternalMatrix);
+                CHECK(!warp.updateLateLatchMatrices(lastTok, *lateOverride));
+                std::memcpy(static_cast<uint8_t*>(externalMatrices.mapped) + externalMatrixOffset,
+                            lateOverride, sizeof(*lateOverride));
+            } else {
+                CHECK(warp.updateLateLatchMatrices(lastTok, *lateOverride));
+            }
         }
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -819,6 +905,9 @@ int main()
         const double mae = computeMae(outPixels, hudlessB, 0, kWidth, 0, kHeight);
         std::cout << "[Test 4] Late-latch async matrix override MAE vs B: " << mae << "\n";
         CHECK(mae < unwarpedB * 0.65);
+        const auto cpuLatchPixels = outPixels;
+        runWarp(plan, 0, nullptr, &lateMats, true);
+        CHECK(outPixels == cpuLatchPixels);
     }
 
     // Test 5: Standard-Z (non-inverted depth)
@@ -1440,6 +1529,385 @@ int main()
         }
     }
 
+    // Test 14: Typed UNORM outputs and record-time rejection of a view-format mismatch.
+    for (VkFormat format : {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_B8G8R8A8_UNORM}) {
+        const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM;
+        if (bgra && !formatlessBgra8) {
+            std::cout << "[Test 14] BGRA8 formatless storage writes unavailable\n";
+            continue;
+        }
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(gpu, format, &properties);
+        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) {
+            std::cout << "[Test 14] Format " << format << " lacks storage support\n";
+            continue;
+        }
+        const bool packed10 = format == VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        const std::string suffix = packed10 ? ".rgb10_a2.spv" : (bgra ? ".bgra8.spv" : ".rgba8.spv");
+        const auto gather = loadSpirv(spvDir + "/latewarp_gather.comp" + suffix);
+        const auto resolve = loadSpirv(spvDir + "/latewarp_resolve.comp" + suffix);
+        const auto resolve32 = loadSpirv(spvDir + "/latewarp_resolve32.comp" + suffix);
+        auto variantInfo = wci;
+        variantInfo.outputFormat = format;
+        variantInfo.allowFormatlessBgra8 = bgra && formatlessBgra8;
+        variantInfo.gatherSpirv = gather.data();
+        variantInfo.gatherSpirvSizeBytes = gather.size() * sizeof(uint32_t);
+        variantInfo.resolveSpirv = resolve.data();
+        variantInfo.resolveSpirvSizeBytes = resolve.size() * sizeof(uint32_t);
+        variantInfo.resolve32Spirv = resolve32.data();
+        variantInfo.resolve32SpirvSizeBytes = resolve32.size() * sizeof(uint32_t);
+        VulkanFrameWarp variant;
+        const bool initialized = variant.init(variantInfo);
+        CHECK(initialized);
+        if (!initialized) continue;
+
+        GpuImage unormOut{};
+        makeImg(format, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, unormOut);
+        auto variantViews = views;
+        variantViews.output = unormOut.view;
+        WarpDispatchConfig cfg{kWidth, kHeight, kWidth, kHeight, 1, camA, camA, {}};
+        auto plan = planFrameWarp(cfg);
+        for (auto path : {WarpPath::Gather, WarpPath::ScatterResolve}) {
+            plan.path = path;
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            CHECK(pBeginCmd(cmd, &bi) == VK_SUCCESS);
+            VkImageMemoryBarrier ob{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ob.srcQueueFamilyIndex = ob.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ob.image = unormOut.image;
+            ob.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            ob.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ob.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ob.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            pBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     0, 0, nullptr, 0, nullptr, 1, &ob);
+            WarpFrameToken token{};
+            variantViews.outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+            CHECK(!variant.record(cmd, plan, variantViews, &token) && !token.valid);
+            variantViews.outputFormat = format;
+            CHECK(variant.record(cmd, plan, variantViews, &token));
+            ob.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ob.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ob.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            ob.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            pBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                     0, 0, nullptr, 0, nullptr, 1, &ob);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {kWidth, kHeight, 1};
+            pCopyImgToBuf(cmd, unormOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readOut.buffer, 1, &region);
+            CHECK(pEndCmd(cmd) == VK_SUCCESS);
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            CHECK(pSubmit(queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS);
+            CHECK(pWaitIdle(queue) == VK_SUCCESS);
+            variant.retireFrame(token);
+
+            const auto pixel = (static_cast<size_t>(kHeight / 2) * kWidth + kWidth / 2) * 4;
+            uint32_t output = 0;
+            std::memcpy(&output, static_cast<const uint8_t*>(readOut.mapped) + pixel, sizeof(output));
+            const uint32_t bits = packed10 ? 10u : 8u;
+            const uint32_t full = (1u << bits) - 1u;
+            for (uint32_t channel = 0; channel < 3; ++channel) {
+                const uint32_t storedChannel = bgra ? 2u - channel : channel;
+                const auto sample = static_cast<int>((output >> (bits * storedChannel)) & full);
+                const auto expected = static_cast<int>(std::lround(
+                    std::clamp(halfToFloat(hudlessA[pixel + channel]), 0.0f, 1.0f) * full));
+                CHECK(std::abs(sample - expected) <= 1);
+            }
+            CHECK((output >> (bits * 3)) == (packed10 ? 3u : 255u));
+        }
+        variant.shutdown();
+        pDestroyView(device, unormOut.view, nullptr);
+        pDestroyImage(device, unormOut.image, nullptr);
+        pFreeMem(device, unormOut.memory, nullptr);
+        std::cout << "[Test 14] Format " << format << " gather/scatter readback checked\n";
+    }
+
+    // Test 15: Recover a hidden stripe from history and reject it when its depth disagrees.
+    {
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                hudlessA[i * 4] = floatToHalf(pole ? 1.0f : 0.0f);
+                hudlessA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 1.0f);
+                hudlessA[i * 4 + 2] = floatToHalf(0.0f);
+                hudlessA[i * 4 + 3] = floatToHalf(1.0f);
+                backbufferA[i * 4] = floatToHalf(0.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 1.0f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+                depthA[i] = pole ? 0.8f : 0.2f;
+                mask[i] = 0.2f;
+            }
+        }
+        uploadAll(depthA);
+        WarpDispatchConfig cfg{kWidth, kHeight, kWidth, kHeight, 0, camA, camA, {}};
+        cfg.targetCamera.worldToView = makeView(0.0f, 0.0f, {0.08f, 0.0f, 0.0f});
+        const auto spatialPlan = planFrameWarp(cfg);
+        CHECK(spatialPlan.path == WarpPath::ScatterResolve);
+        runWarp(spatialPlan, 0, nullptr);
+        const auto spatial = outPixels;
+
+        cfg.historyCamera = camA;
+        const auto historyPlan = planFrameWarp(cfg);
+        CHECK((historyPlan.constants.flags & kWarpHasHistory) != 0u);
+        runWarp(historyPlan, 0, nullptr);
+        uint32_t recovered = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(outPixels[i]) > 0.5f && spatial[i] == 0u) ++recovered;
+        }
+        CHECK(recovered > kHeight);
+        cfg.historyConfidenceInAlpha = true;
+        const auto confidencePlan = planFrameWarp(cfg);
+        benchmarkTemporalFill(runWarp, spatialPlan, historyPlan, confidencePlan);
+        runWarp(historyPlan, 0, nullptr);
+        if (!warp.usingScatter32()) {
+            const auto fastPath = outPixels;
+            auto fallbackInfo = wci;
+            fallbackInfo.forceScatter32 = true;
+            CHECK(warp.init(fallbackInfo));
+            runWarp(historyPlan, 0, nullptr);
+            CHECK(outPixels == fastPath);
+        }
+
+        // The depth still matches. A moving object must not contribute stale
+        // color when the caller marks its history unreliable.
+        const auto trusted = outPixels;
+        CHECK((confidencePlan.constants.flags & kWarpHistoryConfidence) != 0);
+        runWarp(confidencePlan, 0, nullptr);
+        CHECK(outPixels == trusted);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = floatToHalf(0.5f);
+        uploadAll(depthA);
+        runWarp(confidencePlan, 0, nullptr);
+        uint32_t partial = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(trusted[i]) > 0.5f && spatial[i] == 0u &&
+                std::abs(halfToFloat(outPixels[i]) - 0.5f * halfToFloat(trusted[i])) < 0.001f) ++partial;
+        }
+        CHECK(partial == recovered);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = 0;
+        uploadAll(depthA);
+        runWarp(confidencePlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == trusted);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = floatToHalf(1.0f);
+        std::fill(mask.begin(), mask.end(), 0.8f);
+        uploadAll(depthA);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+
+        // Built-in anchor color-consistency rejection (NO caller alpha mask):
+        // Depth matches everywhere, but history background shifted color (0,1,0) -> (1,0.25,0).
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                backbufferA[i * 4 + 0] = floatToHalf(pole ? 0.0f : 1.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 0.25f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+            }
+        }
+        std::fill(mask.begin(), mask.end(), 0.2f);
+        uploadAll(depthA);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+        // Small noise/exposure drift (< 0.15 relative error) must still recover trusted history.
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                backbufferA[i * 4 + 0] = floatToHalf(pole ? 0.0f : 0.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 0.94f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+            }
+        }
+        uploadAll(depthA);
+        runWarp(historyPlan, 0, nullptr);
+        uint32_t driftRecovered = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(trusted[i]) > 0.5f && spatial[i] == 0u &&
+                std::abs(halfToFloat(outPixels[i]) - halfToFloat(trusted[i])) < 0.001f) ++driftRecovered;
+        }
+        CHECK(driftRecovered == recovered);
+        std::cout << "[Test 15] Temporal fill recovered " << recovered << " blue pixels (color-shift rejected)\n";
+    }
+
+    // Test 16: Wide-hole (>15 px, ~36 px disocclusion band) depth-aware fallback on RevZ & StdZ
+    // + 64-bit/32-bit parity check.
+    {
+        auto makeZProj = [&](bool rev) {
+            Mat4 p = makePerspective(kFovY, static_cast<float>(kWidth) / kHeight, kNear, kFar);
+            if (!rev) {
+                const double f = kFar, n = kNear;
+                p.at(2, 2) = static_cast<float>(f / (f - n));
+                p.at(3, 2) = static_cast<float>(-f * n / (f - n));
+            }
+            return p;
+        };
+        auto zDepth = [](const Mat4& p, float zView) {
+            const Vec4 clip = transform({0.0f, 0.0f, zView, 1.0f}, p);
+            return clip.z / clip.w;
+        };
+        for (int z = 0; z < 2; ++z) {
+            const bool revZ = (z == 0);
+            const Mat4 zp = makeZProj(revZ);
+            const float fgZ = zDepth(zp, 2.0f);
+            const float bgZ = zDepth(zp, 25.0f);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t i = static_cast<size_t>(y) * kWidth + x;
+                    const bool isFg = (x >= 360 && x < 640);
+                    hudlessA[i * 4 + 0] = floatToHalf(isFg ? 1.0f : 0.0f);
+                    hudlessA[i * 4 + 1] = floatToHalf(isFg ? 0.0f : 1.0f);
+                    hudlessA[i * 4 + 2] = floatToHalf(0.0f);
+                    hudlessA[i * 4 + 3] = floatToHalf(1.0f);
+                    depthA[i] = isFg ? fgZ : bgZ;
+                }
+            }
+            uploadAll(depthA);
+            const CameraState cA{makeView(0.0f, 0.0f, {0.0f, 0.0f, 0.0f}), zp};
+            const CameraState cT{makeView(0.0f, 0.0f, {0.13f, 0.0f, 0.0f}), zp};
+            WarpDispatchConfig wcfg{kWidth, kHeight, kWidth, kHeight, 1, cA, cT, {}};
+            wcfg.options.depthInverted = revZ;
+            wcfg.options.holeFillMode = HoleFillMode::UnwarpedFallback;
+            runWarp(planFrameWarp(wcfg), 0, nullptr);
+            int unwRed = 0;
+            for (uint32_t x = 602; x < 636; ++x) {
+                const size_t p = (static_cast<size_t>(360) * kWidth + x) * 4;
+                if (halfToFloat(outPixels[p + 0]) > 0.9f) ++unwRed;
+            }
+            CHECK(unwRed > 25);
+
+            wcfg.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            const auto widePlan = planFrameWarp(wcfg);
+            runWarp(widePlan, 0, nullptr);
+            int redBleed = 0;
+            int darkHoles = 0;
+            for (uint32_t y : {180u, 360u, 540u}) {
+                for (uint32_t x = 602; x < 636; ++x) {
+                    const size_t p = (static_cast<size_t>(y) * kWidth + x) * 4;
+                    const float r = halfToFloat(outPixels[p + 0]);
+                    const float g = halfToFloat(outPixels[p + 1]);
+                    if (r > 0.1f) ++redBleed;
+                    if (g < 0.8f && r < 0.1f) ++darkHoles;
+                }
+            }
+            // Note: Test 15 may have switched `warp` to scatter32 when checking fast/fallback parity;
+            // explicitly compare 64-bit (when supported) against 32-bit for exact wide-hole parity.
+            double wideParity = 0.0;
+            if (gpuHasI64Atomics) {
+                const auto wide32 = outPixels;
+                auto fastInfo = wci;
+                fastInfo.forceScatter32 = false;
+                CHECK(warp.init(fastInfo));
+                runWarp(widePlan, 0, nullptr);
+                wideParity = computeMae(outPixels, wide32, 0, kWidth, 0, kHeight);
+                CHECK(wideParity == 0.0);
+                auto fbInfo = wci;
+                fbInfo.forceScatter32 = true;
+                CHECK(warp.init(fbInfo));
+            }
+            std::cout << "[Test 16." << (z + 1) << "] Wide-hole 34px band (" << (revZ ? "RevZ" : "StdZ")
+                      << "): unwRed=" << unwRed << " redBleed=" << redBleed
+                      << " darkHoles=" << darkHoles << " parity64=" << wideParity << "\n";
+            CHECK(redBleed == 0);
+            CHECK(darkHoles == 0);
+        }
+    }
+
+    // Test 17: Border out-of-bounds clamp & projection-jitter alignment (Passthrough, Gather, Scatter).
+    {
+        renderCamera(camA, posA, hudlessA, depthA);
+        std::fill(mask.begin(), mask.end(), 0.0f);
+        for (uint32_t y = 500; y < 700; ++y) {
+            for (uint32_t x = 960; x < 1200; ++x) {
+                mask[static_cast<size_t>(y) * kWidth + x] = 1.0f;
+            }
+        }
+        uploadAll(depthA);
+        auto applyJitter = [](Mat4 p, ProjectionJitterNdc j) {
+            for (int r = 0; r < 4; ++r) {
+                p.at(r, 0) = std::fma(j.x, p.at(r, 3), p.at(r, 0));
+                p.at(r, 1) = std::fma(j.y, p.at(r, 3), p.at(r, 1));
+            }
+            return p;
+        };
+        const ProjectionJitterNdc jA{0.5f / static_cast<float>(kWidth), -0.5f / static_cast<float>(kHeight)};
+        const ProjectionJitterNdc jB{-0.75f / static_cast<float>(kWidth), 0.25f / static_cast<float>(kHeight)};
+        const CameraState camAJ{camA.worldToView, applyJitter(camA.viewToClip, jA)};
+        const CameraState camAJ2{camA.worldToView, applyJitter(camA.viewToClip, jB)};
+        const CameraState camCJ{camC.worldToView, applyJitter(camC.viewToClip, jB)};
+        const CameraState camBJ{camB.worldToView, applyJitter(camB.viewToClip, jB)};
+
+        WarpDispatchConfig jpCfg{kWidth, kHeight, kWidth, kHeight, 1, camAJ, camAJ2, {}};
+        jpCfg.renderedProjectionJitter = jA;
+        jpCfg.targetProjectionJitter = jB;
+        const auto jpPlan = planFrameWarp(jpCfg);
+        CHECK(jpPlan.valid && jpPlan.path == WarpPath::Passthrough);
+        runWarp(jpPlan, 0, nullptr);
+        CHECK(computeMae(outPixels, hudlessA, 0, kWidth, 0, kHeight) == 0.0);
+
+        WarpDispatchConfig gRef{kWidth, kHeight, kWidth, kHeight, 1, camA, camC, {}};
+        runWarp(planFrameWarp(gRef), 0, nullptr);
+        const auto gRefOut = outPixels;
+        WarpDispatchConfig gJit{kWidth, kHeight, kWidth, kHeight, 1, camAJ, camCJ, {}};
+        gJit.renderedProjectionJitter = jA;
+        gJit.targetProjectionJitter = jB;
+        const auto gJitPlan = planFrameWarp(gJit);
+        CHECK(gJitPlan.valid && gJitPlan.path == WarpPath::Gather);
+        runWarp(gJitPlan, 0, nullptr);
+        const double gJitMae = computeMae(outPixels, gRefOut, 0, kWidth, 0, kHeight);
+        CHECK(gJitMae < 0.01);
+
+        WarpDispatchConfig sRef{kWidth, kHeight, kWidth, kHeight, 42, camA, camB, {}};
+        sRef.options.hasNoWarpMask = true;
+        runWarp(planFrameWarp(sRef), 0, nullptr);
+        const auto sRefOut = outPixels;
+        WarpDispatchConfig sJit{kWidth, kHeight, kWidth, kHeight, 42, camAJ, camBJ, {}};
+        sJit.options.hasNoWarpMask = true;
+        sJit.renderedProjectionJitter = jA;
+        sJit.targetProjectionJitter = jB;
+        const auto sJitPlan = planFrameWarp(sJit);
+        CHECK(sJitPlan.valid && sJitPlan.path == WarpPath::ScatterResolve);
+        runWarp(sJitPlan, 0, nullptr);
+        const double sJitMae = computeMae(outPixels, sRefOut, 0, kWidth, 0, kHeight);
+        CHECK(sJitMae < 0.05);
+
+        WarpDispatchConfig nanCfg = jpCfg;
+        nanCfg.renderedProjectionJitter = {std::numeric_limits<float>::quiet_NaN(), 0.0f};
+        CHECK(!planFrameWarp(nanCfg).valid);
+        nanCfg = jpCfg;
+        nanCfg.historyCamera = camA;
+        nanCfg.historyProjectionJitter = {std::numeric_limits<float>::infinity(), 0.0f};
+        CHECK(!planFrameWarp(nanCfg).valid);
+
+        const CameraState camFar{makeView(15.0f, 0.0f, posA), proj};
+        WarpDispatchConfig bCfg{kWidth, kHeight, kWidth, kHeight, 7, camA, camFar, {}};
+        bCfg.options.hasNoWarpMask = true;
+        runWarp(planFrameWarp(bCfg), 0, nullptr);
+        int nonFinite = 0;
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                if (x == 0 || x == kWidth - 1 || y == 0 || y == kHeight - 1) {
+                    const size_t p = (static_cast<size_t>(y) * kWidth + x) * 4;
+                    for (int c = 0; c < 3; ++c) {
+                        if (!std::isfinite(halfToFloat(outPixels[p + c]))) ++nonFinite;
+                    }
+                }
+            }
+        }
+        const double bMaskErr = computeMae(outPixels, hudlessA, 970, 1190, 510, 690);
+        std::cout << "[Test 17] Jitter (gMAE=" << gJitMae << " sMAE=" << sJitMae
+                  << ") & border (nonFinite=" << nonFinite << " maskDelta=" << bMaskErr << ")\n";
+        CHECK(nonFinite == 0);
+        CHECK(bMaskErr == 0.0);
+    }
+
     warp.shutdown();
     pDestroyQP(device, queryPool, nullptr);
     auto killImg = [&](GpuImage& img) {
@@ -1454,12 +1922,11 @@ int main()
     };
     killImg(imgHudless); killImg(imgDepth); killImg(imgUi); killImg(imgMask); killImg(imgBb); killImg(imgOut);
     killBuf(upHudless); killBuf(upDepth); killBuf(upUi); killBuf(upMask); killBuf(upBb); killBuf(readOut);
+    killBuf(externalMatrices);
     pDestroyPool(device, cmdPool, nullptr);
     pDestroyDevice(device, nullptr);
     vkDestroyInstance(instance, nullptr);
-    FreeLibrary(hVk);
 
     std::cout << "\nVulkan warp selftest: " << g_passed << " passed, " << g_failed << " failed." << std::endl;
     return g_failed == 0 ? 0 : 1;
-#endif
 }

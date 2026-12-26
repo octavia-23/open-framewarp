@@ -5,6 +5,21 @@
 #include <cstring>
 
 namespace open_reflex {
+namespace {
+
+CameraState unjitterProjection(CameraState camera, ProjectionJitterNdc jitter)
+{
+    if (jitter.x == 0.0f && jitter.y == 0.0f) return camera;
+    for (int row = 0; row < 4; ++row) {
+        // Undo clip.xy += jitter * clip.w for a row-vector projection.
+        const float w = camera.viewToClip.at(row, 3);
+        camera.viewToClip.at(row, 0) = std::fma(-jitter.x, w, camera.viewToClip.at(row, 0));
+        camera.viewToClip.at(row, 1) = std::fma(-jitter.y, w, camera.viewToClip.at(row, 1));
+    }
+    return camera;
+}
+
+} // namespace
 
 WarpPath selectWarpPath(const CameraState& target,
                         const CameraState& rendered,
@@ -40,18 +55,26 @@ WarpPath selectWarpPath(const CameraState& target,
         return WarpPath::Passthrough;
     }
 
-    // Check that the screen center at mid-depth remains well inside NDC bounds.
-    constexpr float testDepth = 0.5f;
-    const Vec4 reproj = transform({0.0f, 0.0f, testDepth, 1.0f}, buf.targetToRendered);
-    if (std::fabs(reproj.w) < 1e-6f) {
-        return WarpPath::ScatterResolve;
-    }
-    const float ndcX = reproj.x / reproj.w;
-    const float ndcY = reproj.y / reproj.w;
-    if (!std::isfinite(ndcX) || !std::isfinite(ndcY) ||
-        std::fabs(ndcX) > options.gatherMaxCenterShiftNdc ||
-        std::fabs(ndcY) > options.gatherMaxCenterShiftNdc) {
-        return WarpPath::ScatterResolve;
+    // Probe both depth endpoints so the near plane is covered in either depth convention.
+    // Off-center probes also detect scale changes from forward motion.
+    constexpr Vec4 probes[] = {
+        {0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f, 1.0f},
+        {0.0f, 0.0f, 0.5f, 1.0f},
+        {-0.5f, -0.5f, 0.0f, 1.0f}, {-0.5f, -0.5f, 1.0f, 1.0f},
+        {0.5f, 0.5f, 0.0f, 1.0f}, {0.5f, 0.5f, 1.0f, 1.0f}
+    };
+    for (const Vec4& probe : probes) {
+        const Vec4 reproj = transform(probe, buf.targetToRendered);
+        if (reproj.w <= 1e-6f || !std::isfinite(reproj.w)) {
+            return WarpPath::ScatterResolve;
+        }
+        const float dx = reproj.x / reproj.w - probe.x;
+        const float dy = reproj.y / reproj.w - probe.y;
+        if (!std::isfinite(dx) || !std::isfinite(dy) ||
+            std::fabs(dx) > options.gatherMaxCenterShiftNdc ||
+            std::fabs(dy) > options.gatherMaxCenterShiftNdc) {
+            return WarpPath::ScatterResolve;
+        }
     }
 
     return WarpPath::Gather;
@@ -70,14 +93,26 @@ WarpPlan planFrameWarp(const WarpDispatchConfig& config)
         return plan;
     }
 
+    const bool wantHistory = config.historyCamera.has_value();
+    if (!std::isfinite(config.renderedProjectionJitter.x) ||
+        !std::isfinite(config.renderedProjectionJitter.y) ||
+        !std::isfinite(config.targetProjectionJitter.x) ||
+        !std::isfinite(config.targetProjectionJitter.y) ||
+        (wantHistory && (!std::isfinite(config.historyProjectionJitter.x) ||
+                         !std::isfinite(config.historyProjectionJitter.y)))) {
+        return plan;
+    }
+
+    const auto target = unjitterProjection(config.targetCamera, config.targetProjectionJitter);
+    const auto rendered = unjitterProjection(config.renderedCamera, config.renderedProjectionJitter);
     WarpMatrixBuffer matrices{};
-    const bool matricesOk = buildWarpMatrices(config.targetCamera, config.renderedCamera, matrices);
+    const bool matricesOk = buildWarpMatrices(target, rendered, matrices);
     if (!matricesOk && !config.options.useAsyncMatrixBuffer) {
         plan.valid = true;
         plan.path = WarpPath::Passthrough;
     } else {
         plan.valid = true;
-        plan.path = selectWarpPath(config.targetCamera, config.renderedCamera, config.options, &plan.rotationDeg);
+        plan.path = selectWarpPath(target, rendered, config.options, &plan.rotationDeg);
     }
 
     WarpConstants& c = plan.constants;
@@ -99,6 +134,16 @@ WarpPlan planFrameWarp(const WarpDispatchConfig& config)
               (config.options.hasNoWarpMask ? 4u : 0u) |
               (config.options.hdrOutput ? 8u : 0u);
     c.noWarpThreshold = config.options.noWarpThreshold;
+    if (config.historyCamera && plan.path == WarpPath::ScatterResolve &&
+        config.options.holeFillMode == HoleFillMode::NeighborInpaint) {
+        WarpMatrixBuffer historyMatrices{};
+        const auto history = unjitterProjection(*config.historyCamera, config.historyProjectionJitter);
+        if (buildWarpMatrices(history, rendered, historyMatrices)) {
+            c.renderedToHistory = historyMatrices.renderedToTarget;
+            c.flags |= kWarpHasHistory;
+            if (config.historyConfidenceInAlpha) c.flags |= kWarpHistoryConfidence;
+        }
+    }
     return plan;
 }
 

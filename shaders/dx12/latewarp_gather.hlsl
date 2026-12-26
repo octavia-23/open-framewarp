@@ -15,7 +15,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     int2 dstPx = int2(tid.xy);
     float2 dstUv = (float2(dstPx) + 0.5) * invOutputSize;
     if (isNoWarp(dstPx)) {
-        rw_Output[dstPx] = float4(compositeOutput(dstPx, dstUv, false), 1.0);
+        rw_Output[dstPx] = storeColor(compositeOutput(dstPx, dstUv, false));
         return;
     }
 
@@ -24,13 +24,13 @@ void main(uint3 tid : SV_DispatchThreadID)
     float4 renderedClip = mulRowVec(targetClip, targetToRenderedRow);
 
     if (!clipInViewVolume(renderedClip)) {
-        rw_Output[dstPx] = float4(compositeOutput(dstPx, dstUv, false), 1.0);
+        rw_Output[dstPx] = storeColor(compositeOutput(dstPx, dstUv, false));
         return;
     }
 
     float2 srcUv = ndcToUv(renderedClip.xy / renderedClip.w);
-    int2 srcPx = int2(srcUv * float2(outputSize));
+    int2 srcPx = int2(clamp(srcUv * float2(outputSize), float2(0.0, 0.0), float2(outputSize) - 1.0));
     bool valid = inBounds01(srcUv) && !isNoWarp(srcPx);
 
-    rw_Output[dstPx] = float4(compositeOutput(dstPx, srcUv, valid), 1.0);
+    rw_Output[dstPx] = storeColor(compositeOutput(dstPx, srcUv, valid));
 }

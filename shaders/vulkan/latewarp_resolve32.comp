@@ -7,7 +7,7 @@
 
 #include "latewarp_common.glsl"
 
-layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D rw_Output;
+OPEN_REFLEX_OUTPUT_LAYOUT uniform writeonly image2D rw_Output;
 layout(set = 0, binding = 9, std430) readonly buffer ScatterBuffer32 {
     uint data[];
 } b_Scatter32;
@@ -69,7 +69,10 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
     const int maxU = dstPx.y;
     const int maxD = (outH - 1) - dstPx.y;
     const int baseIdx = dstPx.y * outW + dstPx.x;
-    const int cardSteps[3] = int[3](1, 5, 15);
+    // 4 cardinal bounds-free rays (L, R contiguous same-row cache lines first; max 16 reads).
+    // Step 40 bridges wide disocclusions (>15 px, up to ~75 px spans) with zero extra VGPRs,
+    // zero branch divergence, and exact depth-aware rejection (foreground excluded via minD + 0x6000u).
+    const int cardSteps[4] = int[4](1, 5, 15, 40);
 
     uint hitD[4];
     uint hitIdx[4];
@@ -77,8 +80,7 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
     uint nHits = 0u;
     uint minD = 0xFFFFFFFFu;
 
-    // 4 cardinal bounds-free rays (L, R contiguous same-row cache lines first; max 12 reads).
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxL) break;
         uint qIdx = uint(baseIdx - step);
@@ -95,7 +97,7 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
             break;
         }
     }
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxR) break;
         uint qIdx = uint(baseIdx + step);
@@ -112,7 +114,7 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
             break;
         }
     }
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxU) break;
         uint qIdx = uint(baseIdx - step * outW);
@@ -129,7 +131,7 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
             break;
         }
     }
-    for (int s = 0; s < 3; ++s) {
+    for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxD) break;
         uint qIdx = uint(baseIdx + step * outW);
@@ -153,14 +155,16 @@ vec3 inpaintHole(ivec2 dstPx, uint planeOffset)
         uint maxBgD = minD + 0x6000u;
         vec3 sumColor = vec3(0.0);
         float sumWeight = 0.0;
+        uvec2 backgroundSrc = uvec2(0, 0);
         for (uint i = 0u; i < 4u; ++i) {
             if (i < nHits && hitD[i] <= maxBgD) {
                 uvec2 srcPx = unpackScatterCoord(b_Scatter32.data[hitIdx[i]]);
+                if (hitD[i] == minD) backgroundSrc = srcPx;
                 sumColor += texelFetch(t_Hudless, ivec2(srcPx), 0).rgb * hitW[i];
                 sumWeight += hitW[i];
             }
         }
-        vec3 base = sumColor / sumWeight;
+        vec3 base = resolveTemporalHole(dstPx, backgroundSrc, minD, sumColor / sumWeight);
         vec4 ui = ((cb.flags & FLAG_HAS_UI) != 0u) ? texelFetch(t_UI, dstPx, 0) : vec4(0.0);
         if (cb.compositeMode == 1u) {
             vec3 bb = texelFetch(t_Backbuffer, dstPx, 0).rgb;

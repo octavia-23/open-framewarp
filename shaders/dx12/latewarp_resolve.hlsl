@@ -70,10 +70,12 @@ float3 inpaintHole(int2 dstPx)
     float hitW[4];
     uint nHits = 0u;
     uint minD = 0xFFFFFFFFu;
-    static const int cardSteps[3] = { 1, 5, 15 };
+    // 4 cardinal bounds-free unrolled rays (L, R contiguous same-row cache lines first; max 16 reads).
+    // Step 40 bridges wide disocclusions (>15 px, up to ~75 px spans) with zero extra VGPRs,
+    // zero branch divergence, and exact depth-aware rejection (foreground excluded via minD + 0x6000u).
+    static const int cardSteps[4] = { 1, 5, 15, 40 };
 
-    // 4 cardinal bounds-free unrolled rays (L, R contiguous same-row cache lines first; max 12 reads).
-    [unroll] for (int s = 0; s < 3; ++s) {
+    [unroll] for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxL) break;
         uint64_t p = b_Scatter[uint(baseIdx - step)];
@@ -90,7 +92,7 @@ float3 inpaintHole(int2 dstPx)
             break;
         }
     }
-    [unroll] for (int s = 0; s < 3; ++s) {
+    [unroll] for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxR) break;
         uint64_t p = b_Scatter[uint(baseIdx + step)];
@@ -107,7 +109,7 @@ float3 inpaintHole(int2 dstPx)
             break;
         }
     }
-    [unroll] for (int s = 0; s < 3; ++s) {
+    [unroll] for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxU) break;
         uint64_t p = b_Scatter[uint(baseIdx - step * outW)];
@@ -124,7 +126,7 @@ float3 inpaintHole(int2 dstPx)
             break;
         }
     }
-    [unroll] for (int s = 0; s < 3; ++s) {
+    [unroll] for (int s = 0; s < 4; ++s) {
         int step = cardSteps[s];
         if (step > maxD) break;
         uint64_t p = b_Scatter[uint(baseIdx + step * outW)];
@@ -148,13 +150,15 @@ float3 inpaintHole(int2 dstPx)
         uint maxBgD = minD + 0x6000u;
         float3 sumColor = float3(0.0, 0.0, 0.0);
         float sumWeight = 0.0;
+        uint2 backgroundSrc = uint2(0, 0);
         [unroll] for (uint i = 0u; i < 4u; ++i) {
             if (i < nHits && hitD[i] <= maxBgD) {
+                if (hitD[i] == minD) backgroundSrc = hitSrc[i];
                 sumColor += t_Hudless.Load(int3(hitSrc[i], 0)).rgb * hitW[i];
                 sumWeight += hitW[i];
             }
         }
-        float3 base = sumColor / sumWeight;
+        float3 base = resolveTemporalHole(dstPx, backgroundSrc, minD, sumColor / sumWeight);
         float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(dstPx, 0)) : float4(0.0, 0.0, 0.0, 0.0);
         if (compositeMode == 1u) {
             float3 bb = t_Backbuffer.Load(int3(dstPx, 0)).rgb;
@@ -177,7 +181,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     int2 dstPx = int2(tid.xy);
     if (isNoWarp(dstPx)) {
-        rw_Output[dstPx] = float4(compositePx(dstPx, uint2(dstPx), false), 1.0);
+        rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
         return;
     }
     uint64_t payload = loadScatter(dstPx);
@@ -186,14 +190,14 @@ void main(uint3 tid : SV_DispatchThreadID)
         float3 color = (holeFillMode == 2u)
             ? inpaintHole(dstPx)
             : compositePx(dstPx, uint2(dstPx), false);
-        rw_Output[dstPx] = float4(color, 1.0);
+        rw_Output[dstPx] = storeColor(color);
         return;
     }
 
     bool noWarp = false;
     uint2 srcPx = unpackSrcPx(payload, noWarp);
     if (noWarp) {
-        rw_Output[dstPx] = float4(compositePx(dstPx, uint2(dstPx), false), 1.0);
+        rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
         return;
     }
 
@@ -203,10 +207,10 @@ void main(uint3 tid : SV_DispatchThreadID)
         float r = float((h0 >> 4u) & 0xFFFFu) * (1.0 / 65535.0) * ditherRadiusPx;
         int2 off = int2(round(dir * r));
         if (loadScatter(dstPx + off) == 0 || loadScatter(dstPx - off) == 0) {
-            rw_Output[dstPx] = float4(compositePx(dstPx, uint2(dstPx), false), 1.0);
+            rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
             return;
         }
     }
 
-    rw_Output[dstPx] = float4(compositePx(dstPx, srcPx, true), 1.0);
+    rw_Output[dstPx] = storeColor(compositePx(dstPx, srcPx, true));
 }

@@ -19,10 +19,12 @@ constexpr uint32_t kSlotBackbuffer   = 2;
 constexpr uint32_t kSlotUi           = 3;
 constexpr uint32_t kSlotMask         = 4;
 constexpr uint32_t kSlotScatterSrv   = 5;
-constexpr uint32_t kSlotOutputUav    = 6;
-constexpr uint32_t kSlotScatterUav   = 7;
-constexpr uint32_t kSlotScatterClear = 8;
-constexpr uint32_t kDescsPerSlot     = 9;
+constexpr uint32_t kSlotHistoryColor = 6;
+constexpr uint32_t kSlotHistoryDepth = 7;
+constexpr uint32_t kSlotOutputUav    = 8;
+constexpr uint32_t kSlotScatterUav   = 9;
+constexpr uint32_t kSlotScatterClear = 10;
+constexpr uint32_t kDescsPerSlot     = 11;
 constexpr uint32_t kCbStrideBytes    = 256;
 
 } // namespace
@@ -30,6 +32,20 @@ constexpr uint32_t kCbStrideBytes    = 256;
 Dx12FrameWarp::~Dx12FrameWarp()
 {
     shutdown();
+}
+
+static DXGI_FORMAT srgbSrvFormat(DXGI_FORMAT fmt)
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
 }
 
 DXGI_FORMAT Dx12FrameWarp::resolveSrvFormat(DXGI_FORMAT fmt)
@@ -48,10 +64,8 @@ DXGI_FORMAT Dx12FrameWarp::resolveSrvFormat(DXGI_FORMAT fmt)
     case DXGI_FORMAT_R32G8X24_TYPELESS:
         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         return DXGI_FORMAT_B8G8R8A8_UNORM;
     case DXGI_FORMAT_R16G16B16A16_TYPELESS:
         return DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -85,7 +99,7 @@ bool Dx12FrameWarp::createRootSignature()
 {
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = 6; // t0..t5
+    srvRange.NumDescriptors = 8; // t0..t7
     srvRange.BaseShaderRegister = 0;
     srvRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -365,21 +379,24 @@ void Dx12FrameWarp::updateDescriptors(uint32_t slot, const Dx12WarpResources& re
         return h;
     };
 
-    auto writeTexSrv = [&](uint32_t slot, ID3D12Resource* r) {
+    auto writeTexSrv = [&](uint32_t slot, ID3D12Resource* r, uint32_t srgbFlag = 0) {
         const D3D12_RESOURCE_DESC rd = r->GetDesc();
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Format = resolveSrvFormat(rd.Format);
+        srv.Format = (res.colorFlags & srgbFlag) ? srgbSrvFormat(rd.Format) : resolveSrvFormat(rd.Format);
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(r, &srv, cpuAt(slot));
     };
 
-    writeTexSrv(kSlotHudless, res.hudless);
+    writeTexSrv(kSlotHudless, res.hudless, Dx12WarpHudlessSrgb);
     writeTexSrv(kSlotDepth, res.depth);
-    writeTexSrv(kSlotBackbuffer, res.backbuffer ? res.backbuffer : res.hudless);
-    writeTexSrv(kSlotUi, res.ui ? res.ui : res.hudless);
+    writeTexSrv(kSlotBackbuffer, res.backbuffer ? res.backbuffer : res.hudless,
+                res.backbuffer ? Dx12WarpBackbufferSrgb : Dx12WarpHudlessSrgb);
+    writeTexSrv(kSlotUi, res.ui ? res.ui : res.hudless, res.ui ? Dx12WarpUiSrgb : Dx12WarpHudlessSrgb);
     writeTexSrv(kSlotMask, res.noWarpMask ? res.noWarpMask : res.hudless);
+    writeTexSrv(kSlotHistoryColor, res.historyHudless ? res.historyHudless : res.hudless);
+    writeTexSrv(kSlotHistoryDepth, res.historyDepth ? res.historyDepth : res.depth);
 
     const UINT activeElems = outW * outH;
     D3D12_SHADER_RESOURCE_VIEW_DESC sSrv{};
@@ -486,6 +503,38 @@ bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan,
         return false;
     }
 
+    const auto validSrgbInput = [&](ID3D12Resource* resource, uint32_t flag) {
+        return (res.colorFlags & flag) == 0 ||
+               (resource && srgbSrvFormat(resource->GetDesc().Format) != DXGI_FORMAT_UNKNOWN);
+    };
+    if (!validSrgbInput(res.hudless, Dx12WarpHudlessSrgb) ||
+        !validSrgbInput(res.backbuffer, Dx12WarpBackbufferSrgb) ||
+        !validSrgbInput(res.ui, Dx12WarpUiSrgb)) {
+        lastError_ = "DX12 sRGB input flags require matching typed sRGB or typeless RGBA8/BGRA8 textures";
+        return false;
+    }
+    const auto outputFormat = res.output->GetDesc().Format;
+    if (outputFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || outputFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+        lastError_ = "DX12 sRGB output requires a UAV-compatible resource and the sRGB output flag";
+        return false;
+    }
+    constexpr uint32_t hdrOutput = 8u; // FLAG_HDR_OUTPUT
+    constexpr uint32_t srgbOutput = 16u; // FLAG_SRGB_OUTPUT
+    if ((res.colorFlags & Dx12WarpOutputSrgb) != 0u) {
+        const auto uavFormat = resolveUavFormat(outputFormat);
+        if ((plan.constants.flags & hdrOutput) != 0u ||
+            (uavFormat != DXGI_FORMAT_R8G8B8A8_UNORM && uavFormat != DXGI_FORMAT_B8G8R8A8_UNORM)) {
+            lastError_ = "DX12 sRGB output requires an SDR RGBA8/BGRA8 UNORM UAV";
+            return false;
+        }
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{uavFormat};
+        if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0) {
+            lastError_ = "DX12 device lacks typed UAV stores for the requested sRGB output format";
+            return false;
+        }
+    }
+
     // Acquire a free slot — refuse to wrap onto a slot still owned by live/pending GPU work.
     uint32_t slot = kFrameRingSize;
     for (uint32_t probe = 0; probe < kFrameRingSize; ++probe) {
@@ -502,6 +551,10 @@ bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan,
     ringSlot_ = (slot + 1u) % kFrameRingSize;
 
     WarpConstants c = plan.constants;
+    if (!res.historyHudless || !res.historyDepth) c.flags &= ~(kWarpHasHistory | kWarpHistoryConfidence);
+    if ((res.colorFlags & Dx12WarpOutputSrgb) != 0u) {
+        c.flags |= srgbOutput;
+    }
     if (plan.path == WarpPath::Passthrough) {
         c.targetToRendered = Mat4::identity();
         c.renderedToTarget = Mat4::identity();

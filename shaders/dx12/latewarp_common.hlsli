@@ -1,5 +1,5 @@
 // Open Reflex - Shared HLSL SM 6.6 definitions for cross-GPU Frame Warp (DX12 / ReShade).
-// Matches open_reflex::WarpConstants (192 bytes) and row-vector convention:
+// Matches open_reflex::WarpConstants (256 bytes) and row-vector convention:
 //   clip = worldPos * worldToView * viewToClip
 
 #ifndef OPEN_REFLEX_LATEWARP_COMMON_HLSLI
@@ -10,6 +10,8 @@ Texture2D<float>  t_Depth      : register(t1);
 Texture2D<float4> t_Backbuffer : register(t2);
 Texture2D<float4> t_UI         : register(t3);
 Texture2D<float>  t_NoWarpMask : register(t4);
+Texture2D<float4> t_HistoryColor : register(t6);
+Texture2D<float>  t_HistoryDepth : register(t7);
 
 SamplerState s_PointClamp  : register(s0);
 SamplerState s_LinearClamp : register(s1);
@@ -29,12 +31,27 @@ cbuffer WarpConstantsCB : register(b0) {
     float  noWarpThreshold;
     uint   scatterGen;    // 1..63 generation stamp in top 6 bits of scatter keys
     float2 pad;
+    float4 renderedToHistoryRow[4];
 };
 
 static const uint FLAG_HAS_UI          = 1u;
 static const uint FLAG_PREMUL_UI_ALPHA = 2u;
 static const uint FLAG_HAS_NOWARP_MASK = 4u;
 static const uint FLAG_HDR_OUTPUT      = 8u;
+static const uint FLAG_SRGB_OUTPUT     = 16u;
+static const uint FLAG_HAS_HISTORY     = 32u;
+static const uint FLAG_HISTORY_CONFIDENCE = 64u;
+
+float4 storeColor(float3 rgb)
+{
+    if ((flags & FLAG_SRGB_OUTPUT) != 0u) {
+        rgb = saturate(rgb);
+        const float3 low = 12.92 * rgb;
+        const float3 high = 1.055 * pow(rgb, 1.0 / 2.4) - 0.055;
+        rgb = lerp(low, high, step(0.0031308, rgb));
+    }
+    return float4(rgb, 1.0);
+}
 
 float4 mulRowVec(float4 v, float4 rows[4])
 {
@@ -106,11 +123,104 @@ bool isNoWarp(int2 px)
     return t_NoWarpMask.SampleLevel(s_PointClamp, uv, 0.0) > noWarpThreshold;
 }
 
+// Temporal disocclusion fill with layered rejection:
+//   1. Built-in projection, view-volume, and bounds checks.
+//   2. Built-in 4-tap depth consistency against t_HistoryDepth (tolerance 0x2000).
+//   3. Optional caller-supplied per-pixel confidence (FLAG_HISTORY_CONFIDENCE):
+//      t_HistoryColor.a in [0,1] (0 = dynamic/unreliable, 1 = static/reliable),
+//      conservatively reduced via 4-tap min so moving-object edges never bleed.
+//   4. Built-in anchor color-consistency check: projects neighboring backgroundSrc
+//      into history; when all 4 anchor depth taps match, compares current vs prior
+//      2x2 RGB footprint to reject color-shifted/flashed/moving surfaces over static
+//      depth while preserving legitimate hidden background detail (e.g. behind poles).
+float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, float3 fallback)
+{
+    if ((flags & FLAG_HAS_HISTORY) == 0u) return fallback;
+
+    const float orderedDepth = asfloat(backgroundKey << 5);
+    const float rawDepth = depthInverted != 0u ? orderedDepth : 1.0 - orderedDepth;
+    const float2 backgroundUv = (float2(backgroundSrc) + 0.5) * invOutputSize;
+    const float4 renderedBg = float4(uvToNdc(backgroundUv), rawDepth, 1.0);
+    const float4 targetBg = mulRowVec(renderedBg, renderedToTargetRow);
+    if (!clipInViewVolume(targetBg)) return fallback;
+
+    const float2 dstUv = (float2(dstPx) + 0.5) * invOutputSize;
+    const float4 targetHole = float4(uvToNdc(dstUv), targetBg.z / targetBg.w, 1.0);
+    const float4 rendered = mulRowVec(targetHole, targetToRenderedRow);
+    const float4 history = mulRowVec(rendered, renderedToHistoryRow);
+    if (!clipInViewVolume(history)) return fallback;
+    const float2 uv = ndcToUv(history.xy / history.w);
+    if (!inBounds01(uv)) return fallback;
+
+    const uint expected = (packDepthKey(history.z / history.w, false) >> 1) & 0x1FFFFFFu;
+    const float4 depthSamples = t_HistoryDepth.GatherRed(s_PointClamp, uv);
+    [unroll] for (int i = 0; i < 4; ++i) {
+        const uint actual = (packDepthKey(depthSamples[i], false) >> 1) & 0x1FFFFFFu;
+        if (!isfinite(depthSamples[i]) || abs(int(expected) - int(actual)) > 0x2000) return fallback;
+    }
+    float reliability = 1.0;
+    if ((flags & FLAG_HISTORY_CONFIDENCE) != 0u) {
+        const float4 a = t_HistoryColor.GatherAlpha(s_PointClamp, uv);
+        if (!all(isfinite(a)) || any(a <= 0.0) || any(a > 1.0)) return fallback;
+        reliability = min(min(a.x, a.y), min(a.z, a.w));
+        if (reliability <= 0.0) return fallback;
+    }
+
+    // Built-in anchor color-consistency check at backgroundSrc projected into history.
+    const float4 histBg = mulRowVec(renderedBg, renderedToHistoryRow);
+    if (clipInViewVolume(histBg)) {
+        const float2 histBgUv = ndcToUv(histBg.xy / histBg.w);
+        if (inBounds01(histBgUv)) {
+            const uint expectedBg = (packDepthKey(histBg.z / histBg.w, false) >> 1) & 0x1FFFFFFu;
+            const float4 bgDepths = t_HistoryDepth.GatherRed(s_PointClamp, histBgUv);
+            bool anchorDepthOk = true;
+            [unroll] for (int i = 0; i < 4; ++i) {
+                const uint actualBg = (packDepthKey(bgDepths[i], false) >> 1) & 0x1FFFFFFu;
+                if (!isfinite(bgDepths[i]) || abs(int(expectedBg) - int(actualBg)) > 0x2000) {
+                    anchorDepthOk = false;
+                }
+            }
+            const float3 curBg = t_Hudless.Load(int3(backgroundSrc, 0)).rgb;
+            if (anchorDepthOk && all(isfinite(curBg))) {
+                const float4 r4 = t_HistoryColor.GatherRed(s_PointClamp, histBgUv);
+                const float4 g4 = t_HistoryColor.GatherGreen(s_PointClamp, histBgUv);
+                const float4 b4 = t_HistoryColor.GatherBlue(s_PointClamp, histBgUv);
+                float minErr = 1e9;
+                bool anyFinite = false;
+                [unroll] for (int i = 0; i < 4; ++i) {
+                    const float3 tapRgb = float3(r4[i], g4[i], b4[i]);
+                    if (all(isfinite(tapRgb))) {
+                        anyFinite = true;
+                        const float3 diff = abs(tapRgb - curBg);
+                        const float maxCur = max(curBg.r, max(curBg.g, curBg.b));
+                        const float maxTap = max(tapRgb.r, max(tapRgb.g, tapRgb.b));
+                        const float scale = max(1.0, max(maxCur, maxTap));
+                        const float relErr = max(diff.r, max(diff.g, diff.b)) / scale;
+                        minErr = min(minErr, relErr);
+                    }
+                }
+                if (!anyFinite) return fallback;
+                const float anchorReliability = 1.0 - smoothstep(0.15, 0.35, minErr);
+                reliability = min(reliability, anchorReliability);
+                if (reliability <= 0.0) return fallback;
+            }
+        }
+    }
+
+    const float3 previous = t_HistoryColor.SampleLevel(s_LinearClamp, uv, 0.0).rgb;
+    if (!all(isfinite(previous))) return fallback;
+    return reliability == 1.0 ? previous : lerp(fallback, previous, reliability);
+}
+
 float3 compositeOutput(int2 dstPx, float2 srcUv, bool warped)
 {
-    float3 hudlessSrc = warped
-        ? t_Hudless.SampleLevel(s_PointClamp, srcUv, 0.0).rgb
-        : t_Hudless.Load(int3(dstPx, 0)).rgb;
+    float3 hudlessSrc = t_Hudless.Load(int3(dstPx, 0)).rgb;
+    if (warped) {
+        // Keep point sampling with a mask so filtering cannot pull in a protected pixel.
+        hudlessSrc = (flags & FLAG_HAS_NOWARP_MASK) != 0u
+            ? t_Hudless.SampleLevel(s_PointClamp, srcUv, 0.0).rgb
+            : t_Hudless.SampleLevel(s_LinearClamp, srcUv, 0.0).rgb;
+    }
 
     float4 ui = ((flags & FLAG_HAS_UI) != 0u)
         ? t_UI.Load(int3(dstPx, 0))

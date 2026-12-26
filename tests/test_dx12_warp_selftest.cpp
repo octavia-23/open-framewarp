@@ -5,7 +5,11 @@
 #   define NOMINMAX
 #endif
 #include "open_reflex/dx12_backend.hpp"
+#include "temporal_benchmark.hpp"
+#include "open_reflex/dx12_timing.hpp"
+#include "open_reflex/windows_deadline.hpp"
 #include "open_reflex/latewarp_provider.h"
+#include "optiscaler_bridge.hpp"
 
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -19,6 +23,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -244,11 +249,13 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* r, D3D12_RESOURCE_STATES befor
 
 int main(int argc, char** argv)
 {
+    std::string dxilDir = OPEN_REFLEX_DXIL_DIR;
     bool preferLowPower = false;
     bool force32 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "igpu") == 0) preferLowPower = true;
         if (std::strcmp(argv[i], "scatter32") == 0) force32 = true;
+        if (std::strcmp(argv[i], "--dxil-dir") == 0 && i + 1 < argc) dxilDir = argv[++i];
     }
 
     ComPtr<IDXGIFactory6> factory;
@@ -370,7 +377,6 @@ int main(int argc, char** argv)
     CHECK(SUCCEEDED(device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&queryHeap))));
     auto queryReadback = makeBuf(static_cast<UINT64>(qhd.Count) * sizeof(UINT64), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
 
-    const std::string dxilDir = OPEN_REFLEX_DXIL_DIR;
     const auto gDxil = loadBinary(dxilDir + "/latewarp_gather.dxil");
     const auto sDxil = loadBinary(dxilDir + "/latewarp_scatter.dxil");
     const auto rDxil = loadBinary(dxilDir + "/latewarp_resolve.dxil");
@@ -494,6 +500,10 @@ int main(int argc, char** argv)
         CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
         Dx12WarpResources res{texHudless.Get(), texDepth.Get(), texOut.Get(),
                               texBb.Get(), texUi.Get(), texMask.Get(), externalMat};
+        if ((plan.constants.flags & kWarpHasHistory) != 0u) {
+            res.historyHudless = texBb.Get();
+            res.historyDepth = texMask.Get();
+        }
         const bool wantPasses = (outPasses != nullptr) && benchIters > 0 && benchIters <= kBenchIters
                                 && plan.path == WarpPath::ScatterResolve;
         std::vector<WarpFrameToken> tokens;
@@ -584,6 +594,101 @@ int main(int argc, char** argv)
     std::cout << std::fixed << std::setprecision(2);
     std::cout << "\nBaseline unwarped A vs C (1 deg): MAE = " << unwarpedC << " / 255\n";
     std::cout << "Baseline unwarped A vs B (4 deg + 12cm): MAE = " << unwarpedB << " / 255\n\n";
+
+    // Run a native pre-input loop with two fence-protected command slots.
+    // Alternate camera samples to exercise both gather and scatter workloads.
+    {
+        Dx12QueueClock clock;
+        WindowsDeadline timer;
+        LatencyPacer pacer;
+        CHECK(!clock.calibrate(nullptr));
+        if (!clock.calibrate(queue.Get())) {
+            CHECK(false);
+            return 1;
+        }
+        struct Slot {
+            ComPtr<ID3D12CommandAllocator> allocator;
+            ComPtr<ID3D12GraphicsCommandList> list;
+            WarpFrameToken token{};
+            uint64_t input{}, submit{}, fenceValue{};
+        } slots[2];
+        for (auto& slot : slots) {
+            CHECK(SUCCEEDED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(&slot.allocator))));
+            CHECK(SUCCEEDED(device->CreateCommandList(0, qd.Type, slot.allocator.Get(), nullptr,
+                                                      IID_PPV_ARGS(&slot.list))));
+            CHECK(SUCCEEDED(slot.list->Close()));
+        }
+        constexpr unsigned frameCount = 64;
+        unsigned submitted = 0, retired = 0, accepted = 0, peak = 0, sleeps = 0;
+        uint64_t lastSubmit = 0;
+        const auto start = clock.nowNs();
+        while (retired < frameCount) {
+            const auto completed = fence->GetCompletedValue();
+            if (completed == UINT64_MAX || clock.nowNs() - start > 10000000000ull) {
+                std::cerr << "DX12 pacing loop lost the device or timed out\n";
+                return 1;
+            }
+            while (retired < submitted && slots[retired % 2].fenceValue <= completed) {
+                auto& slot = slots[retired % 2];
+                const SIZE_T offset = (retired % 2) * 2 * sizeof(UINT64);
+                D3D12_RANGE range{offset, offset + 2 * sizeof(UINT64)};
+                void* data{};
+                if (FAILED(queryReadback->Map(0, &range, &data))) return 1;
+                const auto* ticks = static_cast<const UINT64*>(data) + (retired % 2) * 2;
+                if (clock.record(pacer, slot.input, slot.submit, ticks[0], ticks[1])) ++accepted;
+                D3D12_RANGE none{};
+                queryReadback->Unmap(0, &none);
+                warp.retireFrame(slot.token);
+                ++retired;
+            }
+            if (submitted == frameCount) {
+                if (retired < submitted) waitGpu();
+                continue;
+            }
+            const auto now = clock.nowNs();
+            const auto delay = pacer.computeSimulationWaitNs(now, {submitted - retired, lastSubmit});
+            if (delay) {
+                ++sleeps;
+                if (submitted - retired >= 2) {
+                    const auto value = slots[retired % 2].fenceValue;
+                    if (FAILED(fence->SetEventOnCompletion(value, fenceEvt)) ||
+                        WaitForSingleObject(fenceEvt, 5000) != WAIT_OBJECT_0) return 1;
+                } else {
+                    timer.waitUntil(now + delay, [&] { return clock.nowNs(); }, 500000);
+                }
+                continue;
+            }
+            auto& slot = slots[submitted % 2];
+            CHECK(slot.fenceValue <= completed);
+            slot.input = clock.nowNs();
+            WarpDispatchConfig config{kWidth, kHeight, kWidth, kHeight, submitted + 1, camA,
+                                      (submitted / 8) % 2 ? camB : camC, {}};
+            const auto plan = planFrameWarp(config);
+            CHECK(SUCCEEDED(slot.allocator->Reset()));
+            auto* list = slot.list.Get();
+            CHECK(SUCCEEDED(list->Reset(slot.allocator.Get(), nullptr)));
+            const UINT index = 2 * (submitted % 2);
+            list->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
+            Dx12WarpResources res{texHudless.Get(), texDepth.Get(), texOut.Get()};
+            CHECK(warp.record(list, plan, res, nullptr, &slot.token));
+            list->EndQuery(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index + 1);
+            list->ResolveQueryData(queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index, 2,
+                                   queryReadback.Get(), index * sizeof(UINT64));
+            CHECK(SUCCEEDED(list->Close()));
+            ID3D12CommandList* lists[] = {list};
+            slot.submit = lastSubmit = clock.nowNs();
+            queue->ExecuteCommandLists(1, lists);
+            slot.fenceValue = ++fenceVal;
+            CHECK(SUCCEEDED(queue->Signal(fence.Get(), slot.fenceValue)));
+            ++submitted;
+            peak = std::max(peak, submitted - retired);
+        }
+        CHECK(accepted > 0);
+        CHECK(peak <= 2);
+        CHECK(warp.inFlightCount() == 0);
+        std::cout << "[Pacing] calibrated frames " << accepted << "/" << submitted
+                  << ", peak pending " << peak << ", waits " << sleeps << "\n";
+    }
 
     // Test 1: Passthrough
     {
@@ -684,7 +789,7 @@ int main(int argc, char** argv)
                     CHECK(SUCCEEDED(alloc->Reset()));
                     CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
                     OpenReflexLatewarpEvalDesc ed{};
-                    ed.structSize = sizeof(ed);
+                    ed.structSize = static_cast<uint32_t>(offsetof(OpenReflexLatewarpEvalDesc, colorFlags));
                     ed.width = kWidth;
                     ed.height = kHeight;
                     ed.hudless = texHudless.Get();
@@ -1494,6 +1599,410 @@ int main(int argc, char** argv)
             }
         }
         FreeLibrary(dll);
+    }
+
+    // Test 15: Decode sRGB color before blending, keep alpha linear, and encode the UAV store.
+    {
+        const auto input = makeTex(DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_FLAG_NONE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+        const auto output = makeTex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const std::vector<uint8_t> constantColor(static_cast<size_t>(f32Bytes), 128);
+        copyToBuf(upUi.Get(), constantColor.data(), constantColor.size());
+        CHECK(Dx12FrameWarp::resolveSrvFormat(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+
+        D3D12_TEXTURE_COPY_LOCATION inputLocation{input.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION outputLocation{output.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+        D3D12_TEXTURE_COPY_LOCATION linearBuffer{};
+        linearBuffer.pResource = upUi.Get();
+        linearBuffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        linearBuffer.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kWidth, kHeight, 1, f32Pitch};
+
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+        cmd->CopyTextureRegion(&inputLocation, 0, 0, 0, &linearBuffer, nullptr);
+        const auto inputReady = transition(input.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd->ResourceBarrier(1, &inputReady);
+        CHECK(SUCCEEDED(cmd->Close()));
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        waitGpu();
+
+        WarpDispatchConfig config{};
+        config.width = kWidth;
+        config.height = kHeight;
+        config.renderedCamera = config.targetCamera = camA;
+        config.options.hasUi = true;
+        WarpPlan plan = planFrameWarp(config);
+        CHECK(plan.valid);
+        Dx12WarpResources resources{input.Get(), texDepth.Get(), output.Get()};
+        resources.ui = input.Get();
+        resources.colorFlags = Dx12WarpHudlessSrgb | Dx12WarpOutputSrgb;
+
+        const double encodedHudless = 128.0 / 255.0;
+        const double scene = std::pow((encodedHudless + 0.055) / 1.055, 2.4);
+        const double alpha = encodedHudless;
+        const double composite = scene * (1.0 - alpha) + encodedHudless * alpha;
+        const int expected = static_cast<int>(std::lround((1.055 * std::pow(composite, 1.0 / 2.4) - 0.055) * 255.0));
+
+        for (auto path : {WarpPath::Passthrough, WarpPath::Gather, WarpPath::ScatterResolve}) {
+            plan.path = path;
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+            WarpFrameToken token{};
+            CHECK(warp.record(cmd.Get(), plan, resources, nullptr, &token));
+            const auto copySrc = transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->ResourceBarrier(1, &copySrc);
+            linearBuffer.pResource = readOut.Get();
+            cmd->CopyTextureRegion(&linearBuffer, 0, 0, 0, &outputLocation, nullptr);
+            const auto outputReady = transition(output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            cmd->ResourceBarrier(1, &outputReady);
+            CHECK(SUCCEEDED(cmd->Close()));
+            queue->ExecuteCommandLists(1, lists);
+            waitGpu();
+            warp.retireFrame(token);
+
+            D3D12_RANGE range{0, static_cast<SIZE_T>(f32Bytes)};
+            void* mapped = nullptr;
+            CHECK(SUCCEEDED(readOut->Map(0, &range, &mapped)));
+            const auto* bytes = static_cast<const uint8_t*>(mapped);
+            const auto pixel = (static_cast<size_t>(kWidth) * (kHeight / 2) + kWidth / 2) * 4;
+            CHECK(std::abs(static_cast<int>(bytes[pixel]) - expected) <= 1);
+            CHECK(bytes[pixel + 3] == 255);
+            const D3D12_RANGE noWrites{0, 0};
+            readOut->Unmap(0, &noWrites);
+        }
+    }
+
+    // Test 16: History reveals a blue stripe covered by a foreground pole in the rendered frame.
+    {
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                hudlessA[i * 4] = floatToHalf(pole ? 1.0f : 0.0f);
+                hudlessA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 1.0f);
+                hudlessA[i * 4 + 2] = floatToHalf(0.0f);
+                hudlessA[i * 4 + 3] = floatToHalf(1.0f);
+                backbufferA[i * 4] = floatToHalf(0.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 1.0f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+                depthA[i] = pole ? 0.8f : 0.2f;
+                mask[i] = 0.2f;
+            }
+        }
+        uploadAll(depthA, false);
+        WarpDispatchConfig cfg{kWidth, kHeight, kWidth, kHeight, 0, camA, camA, {}};
+        cfg.targetCamera.worldToView = makeView(0.0f, 0.0f, {0.08f, 0.0f, 0.0f});
+        const auto spatialPlan = planFrameWarp(cfg);
+        CHECK(spatialPlan.path == WarpPath::ScatterResolve);
+        runWarp(spatialPlan, 0, nullptr);
+        const auto spatial = outPixels;
+
+        cfg.historyCamera = camA;
+        const auto historyPlan = planFrameWarp(cfg);
+        CHECK((historyPlan.constants.flags & kWarpHasHistory) != 0u);
+        runWarp(historyPlan, 0, nullptr);
+        uint32_t recovered = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(outPixels[i]) > 0.5f && spatial[i] == 0u) ++recovered;
+        }
+        CHECK(recovered > kHeight);
+
+        // The depth still matches. A moving object must not contribute stale
+        // color when the caller marks its history unreliable.
+        const auto trusted = outPixels;
+        cfg.historyConfidenceInAlpha = true;
+        const auto confidencePlan = planFrameWarp(cfg);
+        benchmarkTemporalFill(runWarp, spatialPlan, historyPlan, confidencePlan);
+        CHECK((confidencePlan.constants.flags & kWarpHistoryConfidence) != 0);
+        runWarp(confidencePlan, 0, nullptr);
+        CHECK(outPixels == trusted);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = floatToHalf(0.5f);
+        uploadAll(depthA, false);
+        runWarp(confidencePlan, 0, nullptr);
+        uint32_t partial = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(trusted[i]) > 0.5f && spatial[i] == 0u &&
+                std::abs(halfToFloat(outPixels[i]) - 0.5f * halfToFloat(trusted[i])) < 0.001f) ++partial;
+        }
+        CHECK(partial == recovered);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = 0;
+        uploadAll(depthA, false);
+        runWarp(confidencePlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == trusted);
+        for (size_t i = 3; i < backbufferA.size(); i += 4) backbufferA[i] = floatToHalf(1.0f);
+        std::fill(mask.begin(), mask.end(), 0.8f);
+        uploadAll(depthA, false);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+
+        // Built-in anchor color-consistency rejection (NO caller alpha mask):
+        // Depth matches everywhere, but history background shifted color (0,1,0) -> (1,0.25,0).
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                backbufferA[i * 4 + 0] = floatToHalf(pole ? 0.0f : 1.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 0.25f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+            }
+        }
+        std::fill(mask.begin(), mask.end(), 0.2f);
+        uploadAll(depthA, false);
+        runWarp(historyPlan, 0, nullptr);
+        CHECK(outPixels == spatial);
+        // Small noise/exposure drift (< 0.15 relative error) must still recover trusted history.
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                const size_t i = static_cast<size_t>(y) * kWidth + x;
+                const bool pole = x >= 618 && x < 642;
+                backbufferA[i * 4 + 0] = floatToHalf(pole ? 0.0f : 0.0f);
+                backbufferA[i * 4 + 1] = floatToHalf(pole ? 0.0f : 0.94f);
+                backbufferA[i * 4 + 2] = floatToHalf(pole ? 1.0f : 0.0f);
+                backbufferA[i * 4 + 3] = floatToHalf(1.0f);
+            }
+        }
+        uploadAll(depthA, false);
+        runWarp(historyPlan, 0, nullptr);
+        uint32_t driftRecovered = 0;
+        for (size_t i = 2; i < outPixels.size(); i += 4) {
+            if (halfToFloat(trusted[i]) > 0.5f && spatial[i] == 0u &&
+                std::abs(halfToFloat(outPixels[i]) - halfToFloat(trusted[i])) < 0.001f) ++driftRecovered;
+        }
+        CHECK(driftRecovered == recovered);
+        std::cout << "[Test 16] Temporal fill recovered " << recovered << " blue pixels (color-shift rejected)\n";
+
+        // The OptiScaler bridge submits to the game's direct queue and returns the
+        // backbuffer to PRESENT. Use an offscreen surface with the same state contract.
+        auto presented = makeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
+                                 D3D12_RESOURCE_STATE_COPY_DEST);
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+        auto sceneCopy = transition(texHudless.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->ResourceBarrier(1, &sceneCopy);
+        cmd->CopyResource(presented.Get(), texHudless.Get());
+        const D3D12_RESOURCE_BARRIER restored[] = {
+            transition(texHudless.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(presented.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+        };
+        cmd->ResourceBarrier(2, restored);
+        CHECK(SUCCEEDED(cmd->Close()));
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        waitGpu();
+
+        optiscaler::PresentBridge bridge;
+        wchar_t exeDir[MAX_PATH]{};
+        const DWORD exeLen = GetModuleFileNameW(nullptr, exeDir, MAX_PATH);
+        CHECK(exeLen > 0 && exeLen < MAX_PATH);
+        std::wstring providerPath(exeDir, exeLen);
+        const size_t lastSlash = providerPath.find_last_of(L"\\/");
+        providerPath = (lastSlash != std::wstring::npos)
+            ? (providerPath.substr(0, lastSlash + 1) + L"open_latewarp_provider.dll")
+            : std::wstring(L"open_latewarp_provider.dll");
+        const bool loaded = bridge.load(providerPath.c_str(), queue.Get());
+        CHECK(loaded);
+        if (loaded) {
+            optiscaler::PresentFrame frame{};
+            frame.backbuffer = presented.Get();
+            frame.hudless = {texHudless.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            frame.depth = {texDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            frame.renderedWorldToView = camA.worldToView.m.data();
+            frame.targetWorldToView = cfg.targetCamera.worldToView.m.data();
+            frame.viewToClip = camA.viewToClip.m.data();
+            CHECK(bridge.apply(queue.Get(), frame));
+            waitGpu();
+
+            CHECK(SUCCEEDED(alloc->Reset()));
+            CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
+            const auto readBarrier = transition(presented.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            cmd->ResourceBarrier(1, &readBarrier);
+            D3D12_TEXTURE_COPY_LOCATION source{presented.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+            D3D12_TEXTURE_COPY_LOCATION dest{};
+            dest.pResource = readOut.Get();
+            dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dest.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, kWidth, kHeight, 1, rgbaPitch};
+            cmd->CopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
+            CHECK(SUCCEEDED(cmd->Close()));
+            queue->ExecuteCommandLists(1, lists);
+            waitGpu();
+            void* mapped = nullptr;
+            const D3D12_RANGE readRange{0, static_cast<SIZE_T>(rgbaBytes)};
+            CHECK(SUCCEEDED(readOut->Map(0, &readRange, &mapped)));
+            CHECK(std::memcmp(spatial.data(), mapped, static_cast<size_t>(rgbaBytes)) == 0);
+            const D3D12_RANGE noWrites{0, 0};
+            readOut->Unmap(0, &noWrites);
+            std::cout << "[Test 17] OptiScaler bridge output matched the reference warp\n";
+        }
+    }
+
+    // Test 18: Wide-hole (>15 px, ~36 px disocclusion band) depth-aware fallback on RevZ & StdZ.
+    // A wide foreground red wall [360, 640) at z=2m over a pure green background at z=25m shifts
+    // left ~40.5 px while bg shifts ~3.2 px, creating a ~36 px full-height hole [601, 636] where
+    // fast 12-tap cardinal rays miss completely in the center and only hit red near the left edge.
+    {
+        auto makeZProj = [&](bool rev) {
+            Mat4 p = makePerspective(kFovY, static_cast<float>(kWidth) / kHeight, kNear, kFar);
+            if (!rev) {
+                const double f = kFar, n = kNear;
+                p.at(2, 2) = static_cast<float>(f / (f - n));
+                p.at(3, 2) = static_cast<float>(-f * n / (f - n));
+            }
+            return p;
+        };
+        auto zDepth = [](const Mat4& p, float zView) {
+            const Vec4 clip = transform({0.0f, 0.0f, zView, 1.0f}, p);
+            return clip.z / clip.w;
+        };
+        for (int z = 0; z < 2; ++z) {
+            const bool revZ = (z == 0);
+            const Mat4 zp = makeZProj(revZ);
+            const float fgZ = zDepth(zp, 2.0f);
+            const float bgZ = zDepth(zp, 25.0f);
+            for (uint32_t y = 0; y < kHeight; ++y) {
+                for (uint32_t x = 0; x < kWidth; ++x) {
+                    const size_t i = static_cast<size_t>(y) * kWidth + x;
+                    const bool isFg = (x >= 360 && x < 640);
+                    hudlessA[i * 4 + 0] = floatToHalf(isFg ? 1.0f : 0.0f);
+                    hudlessA[i * 4 + 1] = floatToHalf(isFg ? 0.0f : 1.0f);
+                    hudlessA[i * 4 + 2] = floatToHalf(0.0f);
+                    hudlessA[i * 4 + 3] = floatToHalf(1.0f);
+                    depthA[i] = isFg ? fgZ : bgZ;
+                }
+            }
+            uploadAll(depthA, false);
+            const CameraState cA{makeView(0.0f, 0.0f, {0.0f, 0.0f, 0.0f}), zp};
+            const CameraState cT{makeView(0.0f, 0.0f, {0.13f, 0.0f, 0.0f}), zp};
+            WarpDispatchConfig wcfg{kWidth, kHeight, kWidth, kHeight, 1, cA, cT, {}};
+            wcfg.options.depthInverted = revZ;
+            wcfg.options.holeFillMode = HoleFillMode::UnwarpedFallback;
+            runWarp(planFrameWarp(wcfg), 0, nullptr);
+            int unwRed = 0;
+            for (uint32_t x = 602; x < 636; ++x) {
+                const size_t p = (static_cast<size_t>(360) * kWidth + x) * 4;
+                if (halfToFloat(outPixels[p + 0]) > 0.9f) ++unwRed;
+            }
+            CHECK(unwRed > 25);
+
+            wcfg.options.holeFillMode = HoleFillMode::NeighborInpaint;
+            runWarp(planFrameWarp(wcfg), 0, nullptr);
+            int redBleed = 0;
+            int darkHoles = 0;
+            for (uint32_t y : {180u, 360u, 540u}) {
+                for (uint32_t x = 602; x < 636; ++x) {
+                    const size_t p = (static_cast<size_t>(y) * kWidth + x) * 4;
+                    const float r = halfToFloat(outPixels[p + 0]);
+                    const float g = halfToFloat(outPixels[p + 1]);
+                    if (r > 0.1f) ++redBleed;
+                    if (g < 0.8f && r < 0.1f) ++darkHoles;
+                }
+            }
+            std::cout << "[Test 18." << (z + 1) << "] Wide-hole 34px band (" << (revZ ? "RevZ" : "StdZ")
+                      << "): unwRed=" << unwRed << " redBleed=" << redBleed << " darkHoles=" << darkHoles << "\n";
+            CHECK(redBleed == 0);
+            CHECK(darkHoles == 0);
+        }
+    }
+
+    // Test 19: Border out-of-bounds clamp & projection-jitter alignment (Passthrough, Gather, Scatter).
+    {
+        renderCamera(camA, posA, hudlessA, depthA);
+        std::fill(mask.begin(), mask.end(), 0.0f);
+        for (uint32_t y = 500; y < 700; ++y) {
+            for (uint32_t x = 960; x < 1200; ++x) {
+                mask[static_cast<size_t>(y) * kWidth + x] = 1.0f;
+            }
+        }
+        uploadAll(depthA, false);
+        auto applyJitter = [](Mat4 p, ProjectionJitterNdc j) {
+            for (int r = 0; r < 4; ++r) {
+                p.at(r, 0) = std::fma(j.x, p.at(r, 3), p.at(r, 0));
+                p.at(r, 1) = std::fma(j.y, p.at(r, 3), p.at(r, 1));
+            }
+            return p;
+        };
+        const ProjectionJitterNdc jA{0.5f / static_cast<float>(kWidth), -0.5f / static_cast<float>(kHeight)};
+        const ProjectionJitterNdc jB{-0.75f / static_cast<float>(kWidth), 0.25f / static_cast<float>(kHeight)};
+        const CameraState camAJ{camA.worldToView, applyJitter(camA.viewToClip, jA)};
+        const CameraState camAJ2{camA.worldToView, applyJitter(camA.viewToClip, jB)};
+        const CameraState camCJ{camC.worldToView, applyJitter(camC.viewToClip, jB)};
+        const CameraState camBJ{camB.worldToView, applyJitter(camB.viewToClip, jB)};
+
+        // 19.1 Same pose, different jitter -> Passthrough after unjittering.
+        WarpDispatchConfig jpCfg{kWidth, kHeight, kWidth, kHeight, 1, camAJ, camAJ2, {}};
+        jpCfg.renderedProjectionJitter = jA;
+        jpCfg.targetProjectionJitter = jB;
+        const auto jpPlan = planFrameWarp(jpCfg);
+        CHECK(jpPlan.valid && jpPlan.path == WarpPath::Passthrough);
+        runWarp(jpPlan, 0, nullptr);
+        CHECK(computeMae(outPixels, hudlessA, 0, kWidth, 0, kHeight) == 0.0);
+
+        // 19.2 Jittered Gather & ScatterResolve match unjittered references tightly.
+        WarpDispatchConfig gRef{kWidth, kHeight, kWidth, kHeight, 1, camA, camC, {}};
+        runWarp(planFrameWarp(gRef), 0, nullptr);
+        const auto gRefOut = outPixels;
+        WarpDispatchConfig gJit{kWidth, kHeight, kWidth, kHeight, 1, camAJ, camCJ, {}};
+        gJit.renderedProjectionJitter = jA;
+        gJit.targetProjectionJitter = jB;
+        const auto gJitPlan = planFrameWarp(gJit);
+        CHECK(gJitPlan.valid && gJitPlan.path == WarpPath::Gather);
+        runWarp(gJitPlan, 0, nullptr);
+        const double gJitMae = computeMae(outPixels, gRefOut, 0, kWidth, 0, kHeight);
+        CHECK(gJitMae < 0.01);
+
+        WarpDispatchConfig sRef{kWidth, kHeight, kWidth, kHeight, 42, camA, camB, {}};
+        sRef.options.hasNoWarpMask = true;
+        runWarp(planFrameWarp(sRef), 0, nullptr);
+        const auto sRefOut = outPixels;
+        WarpDispatchConfig sJit{kWidth, kHeight, kWidth, kHeight, 42, camAJ, camBJ, {}};
+        sJit.options.hasNoWarpMask = true;
+        sJit.renderedProjectionJitter = jA;
+        sJit.targetProjectionJitter = jB;
+        const auto sJitPlan = planFrameWarp(sJit);
+        CHECK(sJitPlan.valid && sJitPlan.path == WarpPath::ScatterResolve);
+        runWarp(sJitPlan, 0, nullptr);
+        const double sJitMae = computeMae(outPixels, sRefOut, 0, kWidth, 0, kHeight);
+        CHECK(sJitMae < 0.05);
+
+        // 19.3 Non-finite jitter must be rejected cleanly.
+        WarpDispatchConfig nanCfg = jpCfg;
+        nanCfg.renderedProjectionJitter = {std::numeric_limits<float>::quiet_NaN(), 0.0f};
+        CHECK(!planFrameWarp(nanCfg).valid);
+        nanCfg = jpCfg;
+        nanCfg.historyCamera = camA;
+        nanCfg.historyProjectionJitter = {std::numeric_limits<float>::infinity(), 0.0f};
+        CHECK(!planFrameWarp(nanCfg).valid);
+
+        // 19.4 Extreme yaw pan (15 deg): all border pixels finite, no-warp mask exact.
+        const CameraState camFar{makeView(15.0f, 0.0f, posA), proj};
+        WarpDispatchConfig bCfg{kWidth, kHeight, kWidth, kHeight, 7, camA, camFar, {}};
+        bCfg.options.hasNoWarpMask = true;
+        runWarp(planFrameWarp(bCfg), 0, nullptr);
+        int nonFinite = 0;
+        for (uint32_t y = 0; y < kHeight; ++y) {
+            for (uint32_t x = 0; x < kWidth; ++x) {
+                if (x == 0 || x == kWidth - 1 || y == 0 || y == kHeight - 1) {
+                    const size_t p = (static_cast<size_t>(y) * kWidth + x) * 4;
+                    for (int c = 0; c < 3; ++c) {
+                        if (!std::isfinite(halfToFloat(outPixels[p + c]))) ++nonFinite;
+                    }
+                }
+            }
+        }
+        const double bMaskErr = computeMae(outPixels, hudlessA, 970, 1190, 510, 690);
+        std::cout << "[Test 19] Jitter (gMAE=" << gJitMae << " sMAE=" << sJitMae
+                  << ") & border (nonFinite=" << nonFinite << " maskDelta=" << bMaskErr << ")\n";
+        CHECK(nonFinite == 0);
+        CHECK(bMaskErr == 0.0);
     }
 
     warp.shutdown();

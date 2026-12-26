@@ -10,6 +10,13 @@
 
 namespace open_reflex {
 
+enum Dx12WarpColorFlags : uint32_t {
+    Dx12WarpHudlessSrgb = 1u << 0,
+    Dx12WarpBackbufferSrgb = 1u << 1,
+    Dx12WarpUiSrgb = 1u << 2,
+    Dx12WarpOutputSrgb = 1u << 3,
+};
+
 struct Dx12WarpCreateInfo {
     ID3D12Device* device = nullptr;
     uint32_t maxWidth = 0;
@@ -47,6 +54,14 @@ struct Dx12WarpResources {
     // When non-null on warped frames, copied into the CBV on the GPU timeline at execution time (late-latch).
     // Ignored on WarpPath::Passthrough frames.
     ID3D12Resource* matrixBuffer = nullptr;
+    // Typed sRGB inputs are decoded automatically. For typeless RGBA8/BGRA8 inputs,
+    // set the matching flags to select sRGB SRVs. OutputSrgb encodes RGB before a
+    // typed UNORM UAV store. Alpha stays linear.
+    uint32_t colorFlags = 0;
+    // Previous-frame HUD-less color and depth, in NON_PIXEL_SHADER_RESOURCE.
+    // A missing texture disables temporal hole fill for this recording.
+    ID3D12Resource* historyHudless = nullptr;
+    ID3D12Resource* historyDepth = nullptr;
 };
 
 // Self-contained DirectX 12 compute backend for Open Reflex Frame Warp.
@@ -123,7 +138,7 @@ private:
 
     static constexpr uint32_t kFrameRingSize = 8;
 
-    // 256-byte aligned CBV upload ring holding WarpConstants (192 B used per slot).
+    // 256-byte aligned CBV upload ring holding WarpConstants.
     Microsoft::WRL::ComPtr<ID3D12Resource> cbUpload_;
     uint8_t* cbMapped_ = nullptr;
     // 256-byte default-heap CBV ring used when caller supplies an external GPU matrixBuffer (late-latch).

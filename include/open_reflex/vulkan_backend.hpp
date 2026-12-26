@@ -36,6 +36,13 @@ struct VulkanWarpCreateInfo {
     size_t resolve32SpirvSizeBytes = 0;
     bool hasBufferInt64Atomics = true;
     bool forceScatter32 = false;
+    // Must match the storage image declaration in gatherSpirv, resolveSpirv and resolve32Spirv.
+    // Supply the rgba8 or rgb10_a2 shader variants for the corresponding packed UNORM format.
+    VkFormat outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    // For BGRA8, supply the formatless bgra8 variants. Set this only when the device
+    // enabled shaderStorageImageWriteWithoutFormat and format feature flags2 report
+    // STORAGE_IMAGE and STORAGE_WRITE_WITHOUT_FORMAT for the output image tiling.
+    bool allowFormatlessBgra8 = false;
 };
 
 struct VulkanWarpViews {
@@ -46,10 +53,20 @@ struct VulkanWarpViews {
     VkImageView backbuffer = VK_NULL_HANDLE;
     VkImageView ui = VK_NULL_HANDLE;
     VkImageView noWarpMask = VK_NULL_HANDLE;
-    // Required output storage view (GENERAL, VK_FORMAT_R16G16B16A16_SFLOAT):
+    // Required output storage view (GENERAL, same format as VulkanWarpCreateInfo::outputFormat):
     VkImageView output = VK_NULL_HANDLE;
     VkImageLayout inputLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkImageLayout outputLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkFormat outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+    // Optional GPU-timeline late-latch for ScatterResolve. The source must have
+    // TRANSFER_SRC usage and contain a WarpMatrixBuffer at this 4-byte-aligned
+    // offset. Synchronize producer writes for transfer reads before record().
+    VkBuffer matrixBuffer = VK_NULL_HANDLE;
+    VkDeviceSize matrixBufferOffset = 0;
+    // Previous-frame color and depth use inputLayout. Either missing view
+    // disables temporal hole fill for this recording.
+    VkImageView historyHudless = VK_NULL_HANDLE;
+    VkImageView historyDepth = VK_NULL_HANDLE;
 };
 
 // Self-contained Vulkan compute backend for Open Reflex Frame Warp.
@@ -117,6 +134,7 @@ private:
     VkPipeline scatter32CoordPipeline_ = VK_NULL_HANDLE;
     VkPipeline resolve32Pipeline_ = VK_NULL_HANDLE;
     bool useScatter32_ = false;
+    VkFormat outputFormat_ = VK_FORMAT_UNDEFINED;
     static constexpr uint32_t kFrameRingSize = 8;
     static constexpr VkDeviceSize kUboStrideBytes = 256;
 
@@ -126,6 +144,7 @@ private:
     bool slotInUse_[kFrameRingSize] = {};
     uint64_t slotTokenId_[kFrameRingSize] = {};
     bool slotIsPassthrough_[kFrameRingSize] = {};
+    bool slotUsesExternalMatrix_[kFrameRingSize] = {};
     uint64_t nextTokenId_ = 1;
     bool scatterDirty_ = true;
     bool scatterEverUsed_ = false;
@@ -170,6 +189,7 @@ private:
         PFN_vkCmdBindDescriptorSets cmdBindDescriptorSets = nullptr;
         PFN_vkCmdDispatch cmdDispatch = nullptr;
         PFN_vkCmdFillBuffer cmdFillBuffer = nullptr;
+        PFN_vkCmdCopyBuffer cmdCopyBuffer = nullptr;
         PFN_vkCmdPipelineBarrier cmdPipelineBarrier = nullptr;
     } fn_;
 };
