@@ -50,7 +50,21 @@ Both runs confirmed `[lsfg] Attached to Lossless Scaling output window (aff=0)` 
 
 Measured identically via `IDXGIOutputDuplication` (`±40 px`, `20/20 valid` per run, `fmt=87`).
 
-### Post-polish A/B: why coarse idle waits beat a high-res waitable timer
+### Clean back-to-back ABBA repeatability (`holdMs=300`, exact same spot, current build)
+
+Overlay flags: `--window ULTRAKILL --overscan 1.04 --sens 0.10 --fov 70 --delay-locked --delay-ms 18 --vrr-hz 144 --precise-pacing --allow-capture --no-config --smoke 15`.
+
+| Run | `cold_trial0` | `p50` | `mean` | `p95` | `min` / `max` | Shift (1st / peak) | Delta vs paired OFF (`p50`) |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`UK_B2B_OFF_1`** (vanilla) | `21.70 ms` | `21.61 ms` | `20.16 ms` | `22.31 ms` | `15.14` / `22.36` | `131.8` / `135.0 px` | — |
+| **`UK_B2B_ON_1`** (overlay) | **`4.97 ms`** | **`8.36 ms`** | **`8.68 ms`** | **`14.33 ms`** | **`4.85` / `14.76`** | `70.3` / `134.2 px` | **`-13.25 ms` (`-61.3%`)** |
+| **`UK_B2B_ON_2`** (overlay) | **`9.25 ms`** | **`9.37 ms`** | **`9.38 ms`** | **`12.46 ms`** | **`5.02` / `13.03`** | `70.6` / `133.5 px` | **`-11.46 ms` (`-55.0%`)** |
+| **`UK_B2B_OFF_2`** (vanilla) | `21.66 ms` | `20.83 ms` | `18.72 ms` | `21.88 ms` | `14.99` / `22.05` | `130.4` / `135.2 px` | — |
+
+- Across all 40 warped trials (`UK_B2B_ON_1` + `ON_2`), **even the slowest warped frame (`14.76 ms`) beat the fastest vanilla frame (`14.99 ms`)**, with zero cold trial-0 outlier (`4.97 ms` / `9.25 ms`, overlay steady at `63–66 fps` idle / `~135 fps` capture).
+- Combined mean across the ABBA pair: **`21.22 ms → 8.86 ms` p50 (`-12.36 ms` / `-58.2%`)**.
+
+### Earlier `holdMs=180` A/B: why coarse idle waits beat a high-res waitable timer
 
 | Run | Overlay FPS | `cold_trial0` | `p50` | `mean` | `p95` | `min` / `max` |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -59,9 +73,9 @@ Measured identically via `IDXGIOutputDuplication` (`±40 px`, `20/20 valid` per 
 | **`POLISH_ON_EXACT`** (`paceTimer`, before fix) | `90–112` | `22.54 ms` | `21.88 ms` | `20.84 ms` | `24.83 ms` | `6.91` / `29.65` |
 | **`POLISH_AB_WFSO`** (`WaitForSingleObject`, fixed) | `65` idle → `123.5` active | **`11.75 ms`** | **`12.96 ms`** | **`13.78 ms`** | **`20.04 ms`** | **`4.11` / `22.08`** |
 
-A controlled `vrr-hz` sweep with `paceTimer` confirmed monotonic DWM flip-queue buildup: `60 Hz → 10.62 ms`, `72 Hz → 15.45 ms`, `100 Hz → 18.27 ms`, `144 Hz → 21.88 ms`. Restoring coarse `WaitForSingleObject(inputEvent, waitMs)` keeps DWM's queue empty while `WM_INPUT` wakes immediately (`<50 µs`) on mouse motion, and `RotOverlayDx12::warmup()` cut the earlier cold trial-0 outlier from **`40.83 ms` → `11.75 ms`**.
+A controlled `vrr-hz` sweep with `paceTimer` confirmed monotonic DWM flip-queue buildup: `60 Hz → 10.62 ms`, `72 Hz → 15.45 ms`, `100 Hz → 18.27 ms`, `144 Hz → 21.88 ms`. Restoring coarse `WaitForSingleObject(inputEvent, waitMs)` keeps DWM's queue empty while `WM_INPUT` wakes immediately (`<50 µs`) on mouse motion, and `RotOverlayDx12::warmup()` cut the earlier cold trial-0 outlier from **`40.83 ms` → `4.97–9.25 ms`**.
 
-### Earlier `FINAL_*` reference run (`1b5351f`, `20/20 valid`)
+### Earlier `FINAL_*` reference run (`1b5351f`, `holdMs=300`, `20/20 valid`)
 
 | Run | `p50` | `mean` | `p95` | `min` / `max` | Delta vs `FINAL_OFF` (`p50`) |
 | --- | :---: | :---: | :---: | :---: | :---: |

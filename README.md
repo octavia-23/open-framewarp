@@ -13,7 +13,7 @@ Live results on RTX 4050 (`1920×1080`, `144 Hz`) and black-box comparisons agai
 | **GZDoom `35 FPS`** (overlay, `p50` DXGI step) | `21.12 ms` | **`3.83 ms`** | **`-17.29 ms` (`-81.9%`)** |
 | **Lossless Scaling `LSFG3 2×`** (`35/70 FPS`, matched) | `59.56 ms` | **`20.03 ms`** *(matrix `12.92 ms`)* | **`-39.53 ms` (`-66.4%`)** |
 | **Lossless Scaling `LSFG3 3×`** (`35/104 FPS`, matched) | `143.94 ms` | **`27.72 ms`** *(matrix `29.10 ms`)* | **`-116.22 ms` (`-80.7%`)** |
-| **ULTRAKILL `144 Hz`** (overlay, post-polish `p50`) | `16.31 ms` | **`12.96 ms`** *(prior `5.21 ms`)* | **`-3.35 ms` (`-20.5%`)** |
+| **ULTRAKILL `144 Hz`** (overlay, ABBA `holdMs=300` `p50`) | `20.83–21.61 ms` | **`8.36–9.37 ms`** | **`-12.36 ms` (`-58.2%` avg)** |
 | **`warplab` accuracy** (`vs truth B`, lower = better) | `4.93` *(NGX)* | **`4.00`** | **19% lower error** |
 | **4K `4deg_parallax`** (`time` / `Int MAE`, lower = better) | `2.23 ms` / `3.67` *(NGX)* | **`1.76 ms` / `1.59`** | **1.26× faster, 2.3× lower MAE** |
 
