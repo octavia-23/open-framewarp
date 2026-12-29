@@ -1,0 +1,9 @@
+; Copy to open-framewarp-overlay.ini and replace Game.exe with the target name.
+[Game.exe]
+preset=balanced
+cubic=1
+edgeBudget=6
+fov=70
+sens=0.022
+overscan=1.02
+maxWarpDeg=12

@@ -94,8 +94,8 @@ typedef struct OpenReflexFeature15Caps {
     uint32_t supportsScatter32Fallback;  // 1 if SM 6.0 universal 32-bit fallback is supported
     uint32_t supportedOutputFormats;     // Bitmask of OpenReflexFeature15FormatFlags with UAV_TYPED_STORE
     uint32_t supportedSrgbOutputFormats; // Subset of RGBA8/BGRA8 UNORM supporting typed UAV store
-    uint32_t supportsSubrectCrop;        // 0 until Dx12FrameWarp shaders carry native subrect bounds
-    uint32_t supportsJitterOffset;       // 1 (CPU unjittering via OpenReflex_Latewarp_EvaluateFencedEx)
+    uint32_t supportsSubrectCrop;        // 1 for independently offset or cropped rectangles
+    uint32_t supportsJitterOffset;       // 1 for CPU projections and GPU matrix pairs
     uint32_t supportsSkipPrefillFlag;    // 1 (maps to OPEN_REFLEX_HOLE_FILL_UNWARPED)
 } OpenReflexFeature15Caps;
 
@@ -127,7 +127,7 @@ typedef struct OpenReflexFeature15EvalDesc {
     // Validated strictly against ID3D12Resource::GetDesc().
     // Negative origins, zero non-empty dims, non-null subrect on null resource,
     // or out-of-bounds rects return ORFX_F15_ERR_INVALID_SUBRECT (-7).
-    // Valid cropped/offset subrects unsupported by ABI v2 return ORFX_F15_ERR_UNSUPPORTED_SUBRECT (-8).
+    // Output and depth extents set dispatch sizes. Other inputs map to the output by normalized UV.
     OpenReflexFeature15Subrect hudlessSubrect;
     OpenReflexFeature15Subrect depthSubrect;
     OpenReflexFeature15Subrect outputSubrect;
@@ -146,9 +146,9 @@ typedef struct OpenReflexFeature15EvalDesc {
     ID3D12Resource* matrixBuffer;
 
     // Signed NDC projection jitter offset (Jitter.Offset.{X,Y}) removed from
-    // renderedViewToClip on the CPU timeline via OpenReflex_Latewarp_EvaluateFencedEx.
+    // renderedViewToClip on the CPU or compensated in shaders for matrixBuffer.
     // Non-finite values return ORFX_F15_ERR_INVALID_ARG (-1).
-    // Non-zero jitter paired with GPU matrixBuffer returns ORFX_F15_ERR_UNSUPPORTED_OPTION (-9).
+    // Set to zero when the matrix pair is already corrected.
     // Callers needing independent targetJitterX/Y can call OpenReflex_Latewarp_EvaluateFencedEx directly.
     float jitterX;
     float jitterY;

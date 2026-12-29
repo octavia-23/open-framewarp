@@ -1,7 +1,9 @@
+#include "calibration.hpp"
 #include "capture.hpp"
 #include "delay_estimator.hpp"
 #include "mouse_input.hpp"
 #include "overlay_dx12.hpp"
+#include "profile.hpp"
 #include "rotation_guard.hpp"
 
 #define WIN32_LEAN_AND_MEAN
@@ -9,16 +11,23 @@
 #include "open_reflex/latency_pacer.hpp"
 #include "open_reflex/windows_deadline.hpp"
 #include <dwmapi.h>
+#include <io.h>
+#include <shellapi.h>
 #include <winrt/base.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
+#include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -27,6 +36,67 @@
 using namespace rot_overlay;
 
 namespace {
+
+std::atomic<bool> g_stopRequested{false};
+
+BOOL WINAPI consoleCtrlHandler(DWORD ctrlType)
+{
+    if (ctrlType == CTRL_C_EVENT || ctrlType == CTRL_BREAK_EVENT || ctrlType == CTRL_CLOSE_EVENT) {
+        g_stopRequested.store(true, std::memory_order_relaxed);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+class HighResTimerHandle {
+public:
+    HighResTimerHandle()
+    {
+        handle_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (!handle_) handle_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+    ~HighResTimerHandle() { if (handle_) CloseHandle(handle_); }
+    HighResTimerHandle(const HighResTimerHandle&) = delete;
+    HighResTimerHandle& operator=(const HighResTimerHandle&) = delete;
+
+    HANDLE get() const { return handle_; }
+
+    bool setRelativeNs(uint64_t waitNs) const
+    {
+        if (!handle_) return false;
+        LARGE_INTEGER due{};
+        due.QuadPart = open_reflex::WindowsDeadline::computeRelativeDueTime100ns(waitNs);
+        return SetWaitableTimer(handle_, &due, 0, nullptr, nullptr, FALSE) != FALSE;
+    }
+
+private:
+    HANDLE handle_ = nullptr;
+};
+
+double detectMonitorRefreshHz(HWND window)
+{
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    if (monitor) {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(monitor, &mi)) {
+            DEVMODEW dm{};
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+                return static_cast<double>(dm.dmDisplayFrequency);
+            }
+        }
+    }
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+        return static_cast<double>(dm.dmDisplayFrequency);
+    }
+    return 144.0;
+}
 
 bool hdrDesktop(HWND window, bool fallback)
 {
@@ -50,6 +120,20 @@ bool hdrDesktop(HWND window, bool fallback)
     return fallback;
 }
 
+bool isLikelyExclusiveFullscreen(HWND targetHwnd)
+{
+    if (!targetHwnd || GetForegroundWindow() != targetHwnd) return false;
+    using QueryFn = HRESULT (WINAPI*)(QUERY_USER_NOTIFICATION_STATE*);
+    static QueryFn queryState = []() -> QueryFn {
+        HMODULE shell32 = GetModuleHandleW(L"shell32.dll");
+        if (!shell32) shell32 = LoadLibraryW(L"shell32.dll");
+        return shell32 ? reinterpret_cast<QueryFn>(GetProcAddress(shell32, "SHQueryUserNotificationState")) : nullptr;
+    }();
+    if (!queryState) return false;
+    QUERY_USER_NOTIFICATION_STATE state = QUNS_NOT_PRESENT;
+    return SUCCEEDED(queryState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+}
+
 constexpr double kPi = 3.14159265358979323846;
 
 void printAgePercentiles(const char* label, std::vector<double>& samples)
@@ -64,14 +148,113 @@ void printAgePercentiles(const char* label, std::vector<double>& samples)
     samples.clear();
 }
 
-bool containsCaseInsensitive(const std::wstring& hay, const std::wstring& needle)
+std::wstring toLowerAsciiWide(std::wstring s)
 {
-    if (needle.empty()) return false;
-    auto lower = [](wchar_t c) { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c + 32) : c; };
-    std::wstring h = hay, n = needle;
-    std::transform(h.begin(), h.end(), h.begin(), lower);
-    std::transform(n.begin(), n.end(), n.begin(), lower);
-    return h.find(n) != std::wstring::npos;
+    for (wchar_t& c : s) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c + 32);
+    }
+    return s;
+}
+
+std::wstring exeStemLower(const std::wstring& exeLower)
+{
+    if (exeLower.size() > 4 && exeLower.compare(exeLower.size() - 4, 4, L".exe") == 0) {
+        return exeLower.substr(0, exeLower.size() - 4);
+    }
+    return exeLower;
+}
+
+bool isDeprioritizedShellWindow(const std::wstring& exeLower, const std::wstring& classLower)
+{
+    if (classLower == L"cabinetwclass" || classLower == L"consolewindowclass") return true;
+    static constexpr const wchar_t* kShellExes[] = {
+        L"explorer.exe", L"windowsterminal.exe", L"cmd.exe", L"powershell.exe", L"pwsh.exe",
+        L"code.exe", L"chrome.exe", L"msedge.exe", L"firefox.exe", L"brave.exe", L"discord.exe",
+    };
+    for (const wchar_t* name : kShellExes) {
+        if (exeLower == name) return true;
+    }
+    return false;
+}
+
+struct WindowMatchCandidate {
+    std::wstring title;
+    std::wstring exeBasename;
+    std::wstring className;
+    int width = 0;
+    int height = 0;
+    bool minimized = false;
+};
+
+struct WindowMatchScore {
+    bool matched = false;
+    int tier = -1; // 3=exact exe/stem, 2=exact title, 1=title substr, 0=exe substr
+    bool notMinimized = false;
+    bool notShell = false;
+    int64_t area = 0;
+
+    bool betterThan(const WindowMatchScore& o) const
+    {
+        if (matched != o.matched) return matched;
+        if (!matched) return false;
+        return std::tuple{tier, notMinimized, notShell, area} >
+               std::tuple{o.tier, o.notMinimized, o.notShell, o.area};
+    }
+};
+
+WindowMatchScore scoreWindowMatch(const WindowMatchCandidate& cand, const std::wstring& needle)
+{
+    WindowMatchScore s{};
+    const std::wstring needleLower = toLowerAsciiWide(needle);
+    if (needleLower.empty()) return s;
+
+    const std::wstring titleLower = toLowerAsciiWide(cand.title);
+    const std::wstring exeLower = toLowerAsciiWide(cand.exeBasename);
+    const std::wstring stemLower = exeStemLower(exeLower);
+    const std::wstring classLower = toLowerAsciiWide(cand.className);
+
+    if (!exeLower.empty() && (exeLower == needleLower || stemLower == needleLower)) {
+        s.matched = true;
+        s.tier = 3;
+    } else if (titleLower == needleLower) {
+        s.matched = true;
+        s.tier = 2;
+    } else if (titleLower.find(needleLower) != std::wstring::npos) {
+        s.matched = true;
+        s.tier = 1;
+    } else if (!exeLower.empty() && exeLower.find(needleLower) != std::wstring::npos) {
+        s.matched = true;
+        s.tier = 0;
+    } else {
+        return s;
+    }
+
+    s.notMinimized = !cand.minimized;
+    s.notShell = !isDeprioritizedShellWindow(exeLower, classLower);
+    s.area = static_cast<int64_t>(std::max(0, cand.width)) * static_cast<int64_t>(std::max(0, cand.height));
+    return s;
+}
+
+int selectBestWindowIndex(const std::vector<WindowMatchCandidate>& candidates, const std::wstring& needle)
+{
+    int bestIdx = -1;
+    WindowMatchScore bestScore{};
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        const WindowMatchScore score = scoreWindowMatch(candidates[i], needle);
+        if (score.betterThan(bestScore)) {
+            bestScore = score;
+            bestIdx = static_cast<int>(i);
+        }
+    }
+    return bestIdx;
+}
+
+std::wstring getWindowClassNameStr(HWND hwnd)
+{
+    if (!hwnd) return {};
+    wchar_t buf[256]{};
+    const int n = GetClassNameW(hwnd, buf, static_cast<int>(sizeof(buf) / sizeof(buf[0])));
+    return (n > 0) ? std::wstring(buf, static_cast<size_t>(n)) : std::wstring{};
 }
 
 std::wstring utf8ToWide(const char* s)
@@ -112,12 +295,139 @@ bool isCursorVisible()
     return (ci.flags & CURSOR_SHOWING) != 0;
 }
 
+struct LsfgSearchCtx {
+    HWND targetHwnd = nullptr;
+    HWND selfOverlay = nullptr;
+    HMONITOR targetMon = nullptr;
+    HWND found = nullptr;
+    bool foundExcluded = false;
+};
+
+BOOL CALLBACK enumLsfgProc(HWND hwnd, LPARAM lp)
+{
+    auto* ctx = reinterpret_cast<LsfgSearchCtx*>(lp);
+    if (hwnd == ctx->selfOverlay || hwnd == ctx->targetHwnd || !IsWindowVisible(hwnd)) return TRUE;
+    wchar_t cls[64]{};
+    if (GetClassNameW(hwnd, cls, 64) <= 0 || std::wcscmp(cls, L"LosslessScaling") != 0) return TRUE;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_NOACTIVATE) == 0) return TRUE;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r) || (r.right - r.left) < 320 || (r.bottom - r.top) < 200) return TRUE;
+    if (ctx->targetMon && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) != ctx->targetMon) return TRUE;
+    DWORD aff = 0;
+    if (GetWindowDisplayAffinity(hwnd, &aff) && aff != 0) {
+        ctx->foundExcluded = true;
+        return TRUE;
+    }
+    ctx->found = hwnd;
+    return FALSE;
+}
+
+HWND findLosslessScalingOutput(HWND targetHwnd, HWND selfOverlay, bool& excludedFromCapture)
+{
+    excludedFromCapture = false;
+    LsfgSearchCtx ctx{};
+    ctx.targetHwnd = targetHwnd;
+    ctx.selfOverlay = selfOverlay;
+    ctx.targetMon = targetHwnd ? MonitorFromWindow(targetHwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    EnumWindows(enumLsfgProc, reinterpret_cast<LPARAM>(&ctx));
+    excludedFromCapture = ctx.foundExcluded && !ctx.found;
+    return ctx.found;
+}
+
 bool keyJustPressed(int vk, bool& prev)
 {
     const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
     const bool edge = down && !prev;
     prev = down;
     return edge;
+}
+
+bool isInteractiveStdin()
+{
+    return _isatty(_fileno(stdin)) != 0;
+}
+
+int pickWindowInteractive(const std::vector<WindowEntry>& allWindows, std::vector<WindowEntry>& outFiltered)
+{
+    const DWORD selfPid = GetCurrentProcessId();
+    outFiltered.clear();
+    for (const auto& w : allWindows) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(w.hwnd, &pid);
+        if (pid != selfPid) outFiltered.push_back(w);
+    }
+    if (outFiltered.empty()) {
+        std::cout << "No capturable game windows found. Launch your game (Borderless Windowed) and try again.\n";
+        return -1;
+    }
+    std::cout << "open-framewarp-overlay — Select a target window:\n";
+    for (size_t i = 0; i < outFiltered.size(); ++i) {
+        const auto& w = outFiltered[i];
+        const std::wstring exe = resolveWindowExeBasename(w.hwnd);
+        std::cout << "  [" << (i + 1) << "] " << w.width << "x" << w.height << "  ";
+        if (!exe.empty()) std::cout << wideToUtf8(exe) << "  —  ";
+        std::cout << wideToUtf8(w.title) << "\n";
+    }
+    std::cout << "\nEnter number [1-" << outFiltered.size() << "] (0 or Enter to cancel): " << std::flush;
+    std::string line;
+    if (!std::getline(std::cin, line)) return -1;
+    line = profile_detail::trim(line);
+    if (line.empty()) return -1;
+    int choice = -1;
+    const auto res = std::from_chars(line.data(), line.data() + line.size(), choice);
+    if (res.ec != std::errc{} || res.ptr != line.data() + line.size() || choice == 0) return -1;
+    if (choice < 1 || static_cast<size_t>(choice) > outFiltered.size()) {
+        std::cerr << "Invalid selection: " << line << "\n";
+        return -1;
+    }
+    return choice - 1;
+}
+
+std::string formatFpsNumber(double v)
+{
+    if (v <= 0.0) return "uncapped";
+    return profile_detail::formatDouble(v, 1);
+}
+
+std::wstring makeTempIniPath(const char* tag)
+{
+    wchar_t dir[MAX_PATH]{};
+    DWORD n = GetTempPathW(MAX_PATH, dir);
+    std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(dir, n) : std::wstring(L".\\");
+    base += L"ofw_selftest_" + utf8ToWide(tag) + L"_" + std::to_wstring(GetCurrentProcessId()) +
+            L"_" + std::to_wstring(GetTickCount64()) + L".ini";
+    return base;
+}
+
+bool anyTempSiblingsExist(const std::wstring& path)
+{
+    WIN32_FIND_DATAW fd{};
+    const std::wstring pattern = path + L".tmp.*";
+    HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return true;
+}
+
+void renderSyntheticGrid(double yawRad, double pitchRad, double fovYDeg, double aspect,
+                         std::array<float, DelayEstimator::kGridPixels>& outGrid)
+{
+    const double pTanY = std::tan(fovYDeg * 0.5 * kPi / 180.0);
+    const double pTanX = pTanY * aspect;
+    for (uint32_t y = 0; y < DelayEstimator::kGridH; ++y) {
+        for (uint32_t x = 0; x < DelayEstimator::kGridW; ++x) {
+            const double nx = (static_cast<double>(x) + 0.5) / DelayEstimator::kGridW * 2.0 - 1.0;
+            const double ny = (static_cast<double>(y) + 0.5) / DelayEstimator::kGridH * 2.0 - 1.0;
+            const double az = std::atan(nx * pTanX) + yawRad;
+            const double el = std::atan(-ny * pTanY) + pitchRad;
+            const double v = 0.5
+                + 0.22 * std::sin(az * 7.0) * std::cos(el * 6.0)
+                + 0.18 * std::cos(az * 13.0 + el * 9.0)
+                + 0.10 * std::sin(az * 21.0 - el * 15.0);
+            outGrid[static_cast<size_t>(y) * DelayEstimator::kGridW + x] = static_cast<float>(v);
+        }
+    }
 }
 
 int runSelftest(bool lowPower)
@@ -135,7 +445,8 @@ int runSelftest(bool lowPower)
 
     // 1. CPU mouse ring tests (leaky decay + delay-locked delta).
     {
-        MouseTracker mt;
+        auto mtPtr = std::make_unique<MouseTracker>();
+        auto& mt = *mtPtr;
         mt.setDegPerCount(0.1);
         mt.setDecayMs(40.0);
         mt.setDelayLocked(false);
@@ -153,10 +464,29 @@ int runSelftest(bool lowPower)
         mt.injectSample(2.040, 10, 0); // +1 deg at t=2.040
         const AngleDelta dl = mt.sampleWarpDelta(2.040); // now-30ms = 2.010 -> past sample is t=2.000
         check(std::fabs(dl.yawRad * 180.0 / kPi - 5.0) < 1e-4, "delay-locked ring = +5 deg");
+        const auto held = mt.sampleWarpDelta(2.064, nullptr, 2.040);
+        mt.setDelayMs(5);
+        check(held.yawRad == dl.yawRad && mt.sampleWarpDelta(2.066, nullptr, 2.040).yawRad == held.yawRad,
+              "repeated capture retains the entire flick across delay changes");
+        check(mt.sampleWarpDelta(2.070, nullptr, 2.070).yawRad == 0, "new capture retires the flick");
+        check(mt.sampleWarpDelta(2.071, nullptr, 2.100).yawRad == 0, "reject future capture");
+        double peaks[111]{};
+        std::fill_n(peaks, 111, 1.0);
+        check(!DelayEstimator::distinctPeak(peaks, 111, 0), "reject constant pan plateau");
+        std::fill_n(peaks, 111, 0.0);
+        peaks[0] = peaks[60] = 1;
+        check(!DelayEstimator::distinctPeak(peaks, 111, 0), "reject periodic aliases");
+        peaks[60] = 0;
+        check(DelayEstimator::distinctPeak(peaks, 111, 0), "accept distinct boundary peak");
+        const uint64_t fences[] = {23, 22};
+        const bool pending[] = {true, true};
+        check(RotOverlayDx12::oldestProbe(fences, pending) == 1, "poll wrapped slots by fence order");
+        check(mt.rawTotalDx() == 80, "rawTotalDx tracks cumulative horizontal counts");
     }
 
     for (bool locked : {false, true}) {
-        MouseTracker mouse;
+        auto mousePtr = std::make_unique<MouseTracker>();
+        auto& mouse = *mousePtr;
         mouse.setDelayLocked(locked);
         mouse.injectSample(1.0, 1, 0);
         mouse.sampleWarpDelta(1.0);
@@ -171,7 +501,8 @@ int runSelftest(bool lowPower)
     }
 
     {
-        MouseTracker mouse;
+        auto mousePtr = std::make_unique<MouseTracker>();
+        auto& mouse = *mousePtr;
         for (int i = 0; i < 16; ++i) {
             const bool started = mouse.start();
             mouse.stop();
@@ -180,7 +511,8 @@ int runSelftest(bool lowPower)
     }
 
     {
-        MouseTracker mouse;
+        auto mousePtr = std::make_unique<MouseTracker>();
+        auto& mouse = *mousePtr;
         for (int i = 0; i < 5000; ++i) {
             mouse.injectSample(1.0 + i / 8000.0, 1, 0);
         }
@@ -220,8 +552,6 @@ int runSelftest(bool lowPower)
     const uint32_t W = 1920, H = 1080;
     const size_t pxCount = static_cast<size_t>(W) * H;
     std::vector<uint8_t> src(pxCount * 4, 0), out(pxCount * 4, 0);
-    // Paint dark background + sharp white vertical bar at exact +3 deg yaw + red horizontal bar at -2 deg pitch
-    // + green center crosshair + blue bottom HUD strip.
     const double fovYDeg = 70.0;
     const double tanY = std::tan(fovYDeg * 0.5 * kPi / 180.0);
     const double tanX = tanY * (static_cast<double>(W) / static_cast<double>(H));
@@ -233,17 +563,17 @@ int runSelftest(bool lowPower)
             const size_t i = (static_cast<size_t>(y) * W + x) * 4;
             src[i + 3] = 255;
             if (std::abs(static_cast<int>(x) - barX) <= 2) {
-                src[i + 0] = 255; src[i + 1] = 255; src[i + 2] = 255; // white vertical bar
+                src[i + 0] = 255; src[i + 1] = 255; src[i + 2] = 255;
             }
             if (std::abs(static_cast<int>(y) - barY) <= 2) {
-                src[i + 0] = 0; src[i + 1] = 0; src[i + 2] = 255; // red horizontal bar (BGRA)
+                src[i + 0] = 0; src[i + 1] = 0; src[i + 2] = 255;
             }
             if (std::abs(static_cast<int>(x) - static_cast<int>(W / 2)) <= 4 &&
                 std::abs(static_cast<int>(y) - static_cast<int>(H / 2)) <= 4) {
-                src[i + 0] = 0; src[i + 1] = 255; src[i + 2] = 0; // green crosshair
+                src[i + 0] = 0; src[i + 1] = 255; src[i + 2] = 0;
             }
             if (y >= H - 32) {
-                src[i + 0] = 255; src[i + 1] = 80; src[i + 2] = 0; // blue bottom HUD
+                src[i + 0] = 255; src[i + 1] = 80; src[i + 2] = 0;
             }
         }
     }
@@ -263,7 +593,7 @@ int runSelftest(bool lowPower)
     std::cout << "[Test 1] Passthrough MAE: " << passErr << "\n";
     check(passErr == 0.0, "passthrough MAE == 0");
 
-    // 2.2 Pure yaw (+3 deg) must pull the white bar straight to center (x = W/2 - 0.5 pixel center).
+    // 2.2 Pure yaw (+3 deg) must pull the white bar straight to center.
     double yawMs = 0.0;
     const AngleDelta dYaw{3.0 * kPi / 180.0, 0.0};
     check(dx.runOffscreenTest(W, H, src.data(), dYaw, cfg, false, out.data(), &yawMs), "yaw warp run");
@@ -278,7 +608,7 @@ int runSelftest(bool lowPower)
               << ") | 1080p GPU: " << yawMs << " ms\n";
     check(std::fabs(centX - W * 0.5) <= 1.0, "yaw +3 deg lands at screen center");
 
-    // 2.3 Pure pitch (-2 deg) must pull the red bar straight to center (y = H/2).
+    // 2.3 Pure pitch (-2 deg) must pull the red bar straight to center.
     const AngleDelta dPitch{0.0, -2.0 * kPi / 180.0};
     check(dx.runOffscreenTest(W, H, src.data(), dPitch, cfg, false, out.data()), "pitch warp run");
     double sumY = 0.0, sumWY = 0.0;
@@ -305,7 +635,7 @@ int runSelftest(bool lowPower)
     check(crossLocked, "crosshair stays locked under +5 deg yaw");
     check(hudLocked, "bottom HUD strip stays locked under +5 deg yaw");
 
-    // 2.5 Border fill check: clampBorder=false must produce black on exposed left/right edge under +5 deg yaw.
+    // 2.5 Border fill check.
     const size_t ei = (static_cast<size_t>(200) * W + (W - 2)) * 4;
     check(out[ei + 0] == 0 && out[ei + 1] == 0 && out[ei + 2] == 0, "exposed border is black when clampBorder=false");
 
@@ -334,8 +664,89 @@ int runSelftest(bool lowPower)
         check(out[marker + 1] == 125, "changed marker returns to warped scene");
     }
 
-    // Exercise the ReShade projection with a straight line near the viewport edge.
-    // Any out-of-frame sample is black against the nonblack test image.
+    // Odd dimensions exercise the last texel of every pyramid level.
+    for (bool graphics : {false,true}) {
+        constexpr unsigned w = 321, h = 181;
+        const auto marker = (size_t(h/2)*w+w/3)*4;
+        const auto border = (size_t(h/2)*w+w-2)*4;
+        std::vector<uint8_t> image(w*h*4), result(image.size());
+        OverlaySettings q{};
+        q.preset = OverlayPreset::Quality;
+        q.cubic = true;
+        q.crosshairRadiusPx = 0;
+        q.overscan = 1;
+        auto draw = [&](double t) {
+            return dx.runOffscreenTest(w,h,image.data(),dBig,q,false,result.data(),nullptr,graphics,t);
+        };
+        dx.invalidateHistory();
+        for (int frame=0; frame<3; ++frame) {
+            std::fill(image.begin(),image.end(),uint8_t(50+frame*20));
+            image[marker+1] = 255;
+            image[marker] = image[marker+2] = 0;
+            q.frameMotion = {0.025,0};
+            check(draw(4+frame*0.02),"quality mask and reconstruction dispatch");
+            if (!frame) check(std::abs(int(result[border])-50)<=1,"pull-push fills unsupported border");
+        }
+        check(result[marker+1]==255,"temporal confidence protects moving-background HUD");
+        q.view = DebugView::Hud;
+        check(draw(4.04) && result[marker+2]>160 && result[marker+2]<225,
+              "mask heatmap retains confidence on repeated capture");
+        q.view = DebugView::Edges;
+        check(draw(4.04) && result[border+2]==255 && result[border]==0,"edge visualization");
+        q.view = DebugView::Split;
+        const size_t spot = (size_t(h/4)*w+w/4)*4;
+        // A feature newly introduced on the left cannot have HUD confidence.
+        image[spot] = 240;
+        check(draw(4.04) && result[spot]==240,"split leaves left half intact");
+        image[spot] = 90;
+        q.view = DebugView::Fill;
+        check(draw(4.04) && result[border]>0,"filled pyramid debug view");
+        q.view = DebugView::Normal;
+        std::fill(image.begin(),image.end(),uint8_t(235));
+        check(draw(4.06) && result[border]>230 && result[marker+1]>230,"scene cut rejects stale history");
+        // A leftward camera turn exposes the prior frame to the right.
+        q.frameMotion = {-0.13,0};
+        std::fill(image.begin(),image.end(),uint8_t(210));
+        check(draw(4.08) && result[border]>227,"history supplies real pixels beyond right edge");
+        q.preset = OverlayPreset::Balanced;
+        q.view = DebugView::Hud;
+        check(draw(5.0) && result[marker+2]==0,"history expires after discontinuity");
+        q.view = DebugView::Normal;
+        q.preset = OverlayPreset::Performance;
+        for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x)
+            image[(y*w+x)*4] = x%4<2 ? 180 : 60;
+        q.cubic = false;
+        check(draw(5.1),"linear reference");
+        const auto linear = result;
+        q.cubic = true;
+        check(draw(5.1) && result != linear,"five-tap filter changes fractional samples");
+        check(dx.runOffscreenTest(w,h,image.data(),{},q,false,result.data(),nullptr,graphics,5.2)
+              && result==image,"five-tap filter preserves pixel centers");
+    }
+    const auto gentle = limitExposure(slowPan,tanX,tanY,1.02,0.06);
+    check(gentle.yawRad == slowPan.yawRad && gentle.pitchRad == slowPan.pitchRad,"edge knee preserves small turns");
+    const auto bounded = limitExposure({0.2,-0.1},tanX,tanY,1.02,0.06);
+    check(bounded.yawRad>0 && bounded.yawRad<0.2 && bounded.pitchRad == -0.5*bounded.yawRad,
+          "edge limit preserves diagonal direction");
+    for (double aspect : {1.0,16.0/9.0,21.0/9.0}) {
+        const double tx = tanY*aspect;
+        for (double zoom : {1.0,1.02,1.1}) {
+            bool valid = true;
+            double last = 0;
+            for (int step=0;step<=120;++step) {
+                const double yaw = 0.002*step;
+                const auto d = limitExposure({yaw,-0.5*yaw},tx,tanY,zoom,0.06);
+                const auto r = buildRotationMatrix(d.yawRad,d.pitchRad);
+                valid &= d.yawRad >= last-1e-5 && d.yawRad <= yaw+1e-6;
+                last = d.yawRad;
+                for (double x : {-tx/zoom,tx/zoom}) for (double y : {-tanY/zoom,tanY/zoom}) {
+                    auto ray = [&](int i){return r.row0[i]*x+r.row1[i]*y+r.row2[i];};
+                    valid &= std::abs(ray(0)) <= tx*ray(2)*1.12001 && std::abs(ray(1)) <= tanY*ray(2)*1.12001;
+                }
+            }
+            check(valid,"smooth edge knee stays within combined corner budget");
+        }
+    }
     const uint32_t lineX = W / 8;
     std::fill(src.begin(), src.end(), uint8_t{32});
     for (uint32_t y = 0; y < H; ++y) {
@@ -384,19 +795,49 @@ int runSelftest(bool lowPower)
         }
     }
 
-    // 3. Quantitative 20 FPS / 30 FPS / 2x-4x MFG tracking-error simulation (step flick + continuous pan).
-    // Measures mean residual angle error (deg) between true mouse angle and displayed frame angle.
+    // 144 Hz presentation with 1-3 captured poses per base frame.
+    // The ground truth here assumes each generated pose has a known timestamp.
+    for (int fps : {35,60,120}) for (int mult : {1,2,3}) {
+        auto tracker = std::make_unique<MouseTracker>();
+        tracker->setDelayLocked(true);
+        tracker->setDelayMs(36);
+        tracker->setDegPerCount(0.025);
+        int cursor = 0;
+        std::array<double,2100> angle{};
+        double error = 0, rolling = 0;
+        for (int i=16; i<=288; ++i) {
+            const double now = i/144.0;
+            const int frame = int(now*fps*mult);
+            const int held = frame - ((frame%19 == 0) ? 1 : 0);
+            const double stamp = double(held)/(fps*mult);
+            while (cursor < int(now*1000)) {
+                ++cursor;
+                const int dxCount = cursor%160<65 ? 2 : cursor%160<110 ? 0 : -2;
+                tracker->injectSample(cursor*0.001,dxCount,0);
+                angle[cursor] = angle[cursor-1]+dxCount*0.025;
+            }
+            const double truth = angle[cursor]-angle[size_t((stamp-0.036)*1000)];
+            const auto actual = tracker->sampleWarpDelta(now,nullptr,stamp);
+            error += std::abs(actual.yawRad*180/kPi-truth);
+            rolling += std::abs(angle[cursor]-angle[size_t((now-0.036)*1000)]-truth);
+        }
+        std::cout << "  Replay " << fps << "x" << mult << " mean residual (deg) rolling="
+                  << rolling/273 << " anchored=" << error/273 << "\n";
+        check(error/273 < 0.012 && error<rolling,"capture anchor tracks held frames at 144 Hz");
+    }
+
+    // 3. Quantitative 20 FPS / 30 FPS / 2x-4x MFG tracking-error simulation.
     {
         auto simMode = [&](double baseFps, int mfgMult, double renderPipeMs, bool useDelayLock, double paramMs) {
-            MouseTracker sim;
+            auto simPtr = std::make_unique<MouseTracker>();
+            auto& sim = *simPtr;
             sim.setDegPerCount(0.05);
             sim.setDelayLocked(useDelayLock);
             if (useDelayLock) sim.setDelayMs(paramMs);
             else sim.setDecayMs(paramMs);
 
-            const double dt = 0.001; // 1 kHz mouse + 240 Hz present sampling
+            const double dt = 0.001;
             const double framePeriod = 1.0 / baseFps;
-            // Effective delay = base render pipeline + (mfgMult - 1) interpolation frames.
             const double totalDelay = (renderPipeMs * 0.001) + static_cast<double>(mfgMult - 1) * framePeriod;
             std::vector<double> trueAngle(2001, 0.0);
             double cumDeg = 0.0;
@@ -406,15 +847,14 @@ int runSelftest(bool lowPower)
 
             for (int ms = 0; ms <= 2000; ++ms) {
                 const double t = ms * dt;
-                // Realistic sharp flick at t=0.5s (100 counts = 5 deg over 50 ms) then hold + steady pan 1.0..1.5s.
-                int dx = 0;
-                if (ms >= 500 && ms < 550) dx = 2;       // 100 counts/s * 0.05 = 5 deg flick
-                else if (ms >= 1000 && ms < 1500) dx = 1; // smooth pan
-                cumDeg += dx * 0.05;
+                int dxCount = 0;
+                if (ms >= 500 && ms < 550) dxCount = 2;
+                else if (ms >= 1000 && ms < 1500) dxCount = 1;
+                cumDeg += dxCount * 0.05;
                 trueAngle[static_cast<size_t>(ms)] = cumDeg;
-                if (dx != 0) sim.injectSample(t, dx, 0);
+                if (dxCount != 0) sim.injectSample(t, dxCount, 0);
 
-                if (ms >= 400 && (ms % 4 == 0)) { // ~250 Hz overlay present
+                if (ms >= 400 && (ms % 4 == 0)) {
                     const double gameSampleT = t - totalDelay;
                     const int gIdx = std::clamp(static_cast<int>(std::lround(gameSampleT * 1000.0)), 0, ms);
                     const double displayedGameDeg = trueAngle[static_cast<size_t>(gIdx)];
@@ -423,7 +863,7 @@ int runSelftest(bool lowPower)
                         warpDeg = sim.sampleWarpDelta(t).yawRad * (180.0 / kPi);
                     }
                     const double shownDeg = displayedGameDeg + warpDeg;
-                    const double err = shownDeg - cumDeg; // >0 = overshoot/rubber-band, <0 = lag
+                    const double err = shownDeg - cumDeg;
                     absErrSum += std::fabs(err);
                     if (err > maxOvershoot) maxOvershoot = err;
                     ++nEval;
@@ -448,35 +888,14 @@ int runSelftest(bool lowPower)
         }
     }
 
-    // 4. Optical-flow auto-delay estimator proof (Test 6): recover 33 ms, 67 ms, and 133 ms (4x MFG).
+    // 4. Optical-flow auto-delay estimator proof (Test 6).
+    const double aspect = static_cast<double>(W) / static_cast<double>(H);
     {
         std::cout << "\n[Test 6] Auto optical-flow delay estimator (64x36 luma cross-correlation):\n";
-        const double aspect = static_cast<double>(W) / static_cast<double>(H);
-        const double pvfovRad = fovYDeg * kPi / 180.0;
-        const double pTanY = std::tan(pvfovRad * 0.5);
-        const double pTanX = pTanY * aspect;
-
-        auto renderGrid = [&](double yawRad, double pitchRad, std::array<float, DelayEstimator::kGridPixels>& outGrid) {
-            // Smooth multi-frequency texture so block matching is well-conditioned.
-            for (uint32_t y = 0; y < DelayEstimator::kGridH; ++y) {
-                for (uint32_t x = 0; x < DelayEstimator::kGridW; ++x) {
-                    const double nx = (static_cast<double>(x) + 0.5) / DelayEstimator::kGridW * 2.0 - 1.0;
-                    const double ny = (static_cast<double>(y) + 0.5) / DelayEstimator::kGridH * 2.0 - 1.0;
-                    const double az = std::atan(nx * pTanX) + yawRad;
-                    const double el = std::atan(-ny * pTanY) + pitchRad;
-                    const double v = 0.5
-                        + 0.22 * std::sin(az * 7.0) * std::cos(el * 6.0)
-                        + 0.18 * std::cos(az * 13.0 + el * 9.0)
-                        + 0.10 * std::sin(az * 21.0 - el * 15.0);
-                    outGrid[static_cast<size_t>(y) * DelayEstimator::kGridW + x] = static_cast<float>(v);
-                }
-            }
-        };
-
         for (double trueDelayMs : {33.0, 67.0, 133.0}) {
-            MouseTracker mt;
+            auto mtPtr = std::make_unique<MouseTracker>();
+            auto& mt = *mtPtr;
             mt.setDegPerCount(0.05);
-            // Generate rich non-periodic yaw+pitch motion profile at 1 kHz over 1.6 seconds.
             for (int ms = 0; ms <= 1600; ++ms) {
                 const double t = ms * 0.001;
                 const double vx = std::sin(t * 11.3) * 1.6 + std::cos(t * 23.7) * 0.9;
@@ -486,15 +905,16 @@ int runSelftest(bool lowPower)
                 if (mdx != 0 || mdy != 0) mt.injectSample(t, mdx, mdy);
             }
 
-            DelayEstimator est;
-            std::array<float, DelayEstimator::kGridPixels> grid{};
+            auto estPtr = std::make_unique<DelayEstimator>();
+            auto& est = *estPtr;
+            auto gridPtr = std::make_unique<std::array<float, DelayEstimator::kGridPixels>>();
+            auto& grid = *gridPtr;
             DelayEstimate last{};
-            // Simulate 30 FPS captured frames arriving `trueDelayMs` late.
             for (int ms = 200; ms <= 1550; ms += 33) {
                 const double tCap = ms * 0.001;
                 const double tRender = tCap - trueDelayMs * 0.001;
                 const AngleDelta pose = mt.queryDeltaBetween(0.0, tRender);
-                renderGrid(pose.yawRad, pose.pitchRad, grid);
+                renderSyntheticGrid(pose.yawRad, pose.pitchRad, fovYDeg, aspect, grid);
                 last = est.update(tCap, grid.data(), fovYDeg, aspect, mt);
             }
             const double errMs = std::fabs(last.delayMs - trueDelayMs);
@@ -506,6 +926,368 @@ int runSelftest(bool lowPower)
         }
     }
 
+    // 5. Profile INI persistence, escaping, CLI precedence, and atomic write (Test 7).
+    {
+        std::cout << "\n[Test 7] Per-game INI profile persistence & atomic write:\n";
+        const std::wstring iniPath = makeTempIniPath("profile");
+        DeleteFileW(iniPath.c_str());
+
+        check(sanitizeSectionName(L"ULTRAKILL [Demo] v2.exe") == "ultrakill_demo_v2.exe",
+              "profile sanitizes brackets/spaces/case");
+        check(sanitizeSectionName(L"  [bad]\r\nname!!  ") == "bad_name",
+              "profile strips newlines/special chars");
+        check(sanitizeSectionName(L"___") == "default",
+              "profile empty fallback is 'default'");
+
+        GameProfile p1{};
+        p1.fov = 90.5;
+        p1.sens = 0.022345;
+        p1.delayMs = 41.25;
+        p1.delayLocked = true;
+        p1.vrrHz = 144.0;
+        p1.overscan = 1.03;
+        p1.staticHud = true;
+        p1.preset = "quality";
+        p1.cubic = false;
+        p1.edgeBudget = 6.5;
+        p1.invertY = false;
+        p1.maxWarpDeg = 10.5;
+        check(saveGameProfile(iniPath, "ultrakill.exe", p1), "profile save game 1");
+        check(!anyTempSiblingsExist(iniPath), "profile atomic write leaves no temp files");
+
+        GameProfile p2{};
+        p2.fov = 105.0;
+        p2.sens = 0.044;
+        p2.invertY = true;
+        check(saveGameProfile(iniPath, "DOOM Eternal [Win64]", p2), "profile save game 2");
+        check(!anyTempSiblingsExist(iniPath), "profile atomic write game 2 leaves no temp files");
+
+        GameProfile loaded1{}, loaded2{};
+        bool found1 = false, found2 = false, foundMissing = false;
+        check(loadGameProfile(iniPath, "ULTRAKILL.EXE", loaded1, &found1) && found1,
+              "profile reload game 1 case-insensitive");
+        check(loadGameProfile(iniPath, "DOOM Eternal [Win64]", loaded2, &found2) && found2,
+              "profile reload game 2 sanitized round-trip");
+        GameProfile missing{};
+        check(!loadGameProfile(iniPath, "nonexistent.exe", missing, &foundMissing) && !foundMissing,
+              "profile missing section reports not found");
+
+        check(loaded1.fov && std::fabs(*loaded1.fov - 90.5) < 1e-6, "profile fov round-trip");
+        check(loaded1.sens && std::fabs(*loaded1.sens - 0.022345) < 1e-7, "profile sens round-trip");
+        check(loaded1.delayMs && std::fabs(*loaded1.delayMs - 41.25) < 1e-6, "profile delayMs round-trip");
+        check(loaded1.delayLocked && *loaded1.delayLocked, "profile delayLocked round-trip");
+        check(loaded1.vrrHz && std::fabs(*loaded1.vrrHz - 144.0) < 1e-6, "profile vrrHz round-trip");
+        check(loaded1.overscan && std::fabs(*loaded1.overscan - 1.03) < 1e-6, "profile overscan round-trip");
+        check(loaded1.preset == p1.preset && loaded1.cubic == p1.cubic && loaded1.edgeBudget == p1.edgeBudget,
+              "profile preserves custom preset and sampling options");
+        check(loaded1.staticHud && *loaded1.staticHud, "profile staticHud round-trip");
+        check(loaded1.invertY && !*loaded1.invertY, "profile invertY round-trip");
+        check(loaded1.maxWarpDeg && std::fabs(*loaded1.maxWarpDeg - 10.5) < 1e-6, "profile maxWarpDeg round-trip");
+        check(loaded2.fov && std::fabs(*loaded2.fov - 105.0) < 1e-6, "profile game 2 preserved");
+        check(loaded2.invertY && *loaded2.invertY, "profile game 2 invertY preserved");
+
+        // Update game 1 and verify game 2 + custom comment stay intact.
+        const std::string withComment = "; user comment line\r\n";
+        std::string cur;
+        check(profile_detail::readAllBytes(iniPath, cur), "read temp ini");
+        check(profile_detail::writeAllBytesAtomic(iniPath, withComment + cur), "prepend comment");
+        GameProfile p1Updated = p1;
+        p1Updated.fov = 95.0;
+        p1Updated.sens = 0.03125;
+        check(saveGameProfile(iniPath, "ultrakill.exe", p1Updated), "update game 1 section");
+        std::string afterUpdate;
+        check(profile_detail::readAllBytes(iniPath, afterUpdate), "read updated ini");
+        check(afterUpdate.find("; user comment line") != std::string::npos, "profile update preserves comments");
+        check(loadGameProfile(iniPath, "ultrakill.exe", loaded1) && std::fabs(*loaded1.fov - 95.0) < 1e-6 &&
+              std::fabs(*loaded1.sens - 0.03125) < 1e-7, "profile update persists new values");
+        check(loadGameProfile(iniPath, "DOOM Eternal [Win64]", loaded2) && std::fabs(*loaded2.fov - 105.0) < 1e-6,
+              "profile update preserves sibling section");
+
+        // Corrupt / NaN / out-of-range values are rejected or clamped safely.
+        const std::string corrupt =
+            "[corrupt.exe]\r\n"
+            "fov=999\r\n"
+            "sens=nan\r\n"
+            "delayMs=inf\r\n"
+            "overscan=0.5\r\n"
+            "maxWarpDeg=120\r\n";
+        check(profile_detail::writeAllBytesAtomic(iniPath, corrupt), "write corrupt ini");
+        GameProfile cp{};
+        check(loadGameProfile(iniPath, "corrupt.exe", cp), "load corrupt section");
+        check(cp.fov && *cp.fov == 140.0, "corrupt fov clamped to 140");
+        check(!cp.sens.has_value(), "corrupt NaN sens rejected");
+        check(!cp.delayMs.has_value(), "corrupt Inf delayMs rejected");
+        check(cp.overscan && *cp.overscan == 1.0, "corrupt overscan clamped to 1.0");
+        check(cp.maxWarpDeg && *cp.maxWarpDeg == 45.0, "corrupt maxWarpDeg clamped to 45");
+
+        // CLI precedence over INI over default.
+        check(resolveSetting(true, 110.0, loaded1.fov, 70.0) == 110.0, "CLI overrides INI");
+        check(resolveSetting(false, 70.0, loaded1.fov, 70.0) == 95.0, "INI overrides default");
+        check(resolveSetting(false, 70.0, std::optional<double>{}, 70.0) == 70.0, "default used when unset");
+
+        DeleteFileW(iniPath.c_str());
+    }
+
+    // 6. F12 360-degree sensitivity calibration math & guards (Test 8).
+    {
+        std::cout << "\n[Test 8] F12 360-degree calibration math & guards:\n";
+        Turn360Calibrator cal;
+        check(!cal.finish(1000).ok, "calib finish rejected when inactive");
+        cal.start(1000);
+        check(cal.active(), "calib becomes active");
+        const auto pos = cal.finish(1000 + 16364);
+        check(pos.ok && pos.counts == 16364 && std::fabs(pos.degPerCount - (360.0 / 16364.0)) < 1e-9,
+              "calib positive 360 turn computes exact deg/count");
+        check(!cal.active(), "calib resets after finish");
+
+        cal.start(500);
+        const auto neg = cal.finish(500 - 8000);
+        check(neg.ok && neg.counts == 8000 && std::fabs(neg.degPerCount - 0.045) < 1e-9,
+              "calib negative 360 turn computes exact deg/count");
+
+        cal.start(100);
+        const auto zero = cal.finish(100);
+        check(!zero.ok && zero.counts == 0, "calib rejects zero counts");
+
+        cal.start(100);
+        const auto tiny = cal.finish(150);
+        check(!tiny.ok && tiny.counts == 50, "calib rejects <100 counts");
+
+        cal.start(0);
+        const auto hugeDeg = cal.finish(150); // 360/150 = 2.4 > 2.0 max
+        check(!hugeDeg.ok, "calib rejects insane high deg/count (>2.0)");
+
+        cal.start(0);
+        const auto extreme = cal.finish(std::numeric_limits<int64_t>::max());
+        check(!extreme.ok, "calib rejects insane low deg/count (<0.0005)");
+
+        cal.start(1000);
+        cal.cancel();
+        check(!cal.active() && !cal.finish(20000).ok, "calib Escape cancel clears state");
+    }
+
+    // 7. Auto-sensitivity estimation accuracy on synthetic shifted frames (Test 9).
+    {
+        std::cout << "\n[Test 9] Auto-sensitivity estimator (yaw OLS, confidence-gated):\n";
+        const double trueDelayMs = 67.0;
+        const double trueSens = 0.05;
+        for (double cfgSens : {0.025, 0.075}) {
+            auto trueMousePtr = std::make_unique<MouseTracker>();
+            auto cfgMousePtr = std::make_unique<MouseTracker>();
+            auto& trueMouse = *trueMousePtr;
+            auto& cfgMouse = *cfgMousePtr;
+            trueMouse.setDegPerCount(trueSens);
+            cfgMouse.setDegPerCount(cfgSens);
+            for (int ms = 0; ms <= 1800; ++ms) {
+                const double t = ms * 0.001;
+                const double vx = std::sin(t * 11.3) * 1.6 + std::cos(t * 23.7) * 0.9;
+                const double vy = std::cos(t * 9.1) * 1.1 + std::sin(t * 19.4) * 0.6;
+                const int mdx = static_cast<int>(std::lround(vx * 3.0));
+                const int mdy = static_cast<int>(std::lround(vy * 3.0));
+                if (mdx != 0 || mdy != 0) {
+                    trueMouse.injectSample(t, mdx, mdy);
+                    cfgMouse.injectSample(t, mdx, mdy);
+                }
+            }
+            auto estPtr = std::make_unique<DelayEstimator>();
+            auto& est = *estPtr;
+            auto gridPtr = std::make_unique<std::array<float, DelayEstimator::kGridPixels>>();
+            auto& grid = *gridPtr;
+            DelayEstimate last{};
+            for (int ms = 200; ms <= 1750; ms += 33) {
+                const double tCap = ms * 0.001;
+                const double tRender = tCap - trueDelayMs * 0.001;
+                const AngleDelta pose = trueMouse.queryDeltaBetween(0.0, tRender);
+                renderSyntheticGrid(pose.yawRad, pose.pitchRad, fovYDeg, aspect, grid);
+                last = est.update(tCap, grid.data(), fovYDeg, aspect, cfgMouse);
+            }
+            const double relErr = std::fabs(last.suggestedDegPerCount - trueSens) / trueSens;
+            std::cout << "  cfg=" << cfgSens << " true=" << trueSens
+                      << " -> suggested=" << last.suggestedDegPerCount
+                      << " (ratio=" << last.sensRatio << ", relErr=" << (relErr * 100.0)
+                      << "%, conf=" << last.confidence << ")\n";
+            check(last.locked && last.sensValid, "auto-sens locks & validates on synthetic shifted frames");
+            check(relErr <= 0.15, "auto-sens estimate within 15% of ground truth");
+        }
+
+        // Flat frames must never trigger sensValid.
+        auto flatEstPtr = std::make_unique<DelayEstimator>();
+        auto flatMousePtr = std::make_unique<MouseTracker>();
+        auto flatPtr = std::make_unique<std::array<float, DelayEstimator::kGridPixels>>();
+        auto& flatEst = *flatEstPtr;
+        auto& flatMouse = *flatMousePtr;
+        auto& flat = *flatPtr;
+        flat.fill(0.5f);
+        DelayEstimate flatOut{};
+        for (int i = 0; i < 20; ++i) {
+            flatOut = flatEst.update(i * 0.033, flat.data(), fovYDeg, aspect, flatMouse);
+        }
+        check(!flatOut.locked && !flatOut.sensValid, "flat/menu frames never produce delay lock or auto-sens");
+    }
+
+    // 8. Menu-pause estimator isolation (Test 10).
+    {
+        std::cout << "\n[Test 10] Menu-pause estimator isolation:\n";
+        const double trueDelayMs = 67.0;
+        auto mtPtr = std::make_unique<MouseTracker>();
+        auto& mt = *mtPtr;
+        mt.setDegPerCount(0.05);
+        for (int ms = 0; ms <= 3000; ++ms) {
+            const double t = ms * 0.001;
+            if (ms >= 800 && ms < 1300) {
+                // Simulated menu pause: wild unrelated cursor movement.
+                mt.injectSample(t, (ms % 4 == 0) ? 15 : -10, 8);
+                continue;
+            }
+            const double vx = std::sin(t * 11.3) * 1.6 + std::cos(t * 23.7) * 0.9;
+            const double vy = std::cos(t * 9.1) * 1.2 + std::sin(t * 19.4) * 0.7;
+            const int mdx = static_cast<int>(std::lround(vx * 3.0));
+            const int mdy = static_cast<int>(std::lround(vy * 3.0));
+            if (mdx != 0 || mdy != 0) mt.injectSample(t, mdx, mdy);
+        }
+        auto estPtr = std::make_unique<DelayEstimator>();
+        auto& est = *estPtr;
+        auto gridPtr = std::make_unique<std::array<float, DelayEstimator::kGridPixels>>();
+        auto& grid = *gridPtr;
+        DelayEstimate last{};
+        for (int ms = 200; ms < 800; ms += 33) {
+            const double tCap = ms * 0.001;
+            const AngleDelta pose = mt.queryDeltaBetween(0.0, tCap - trueDelayMs * 0.001);
+            renderSyntheticGrid(pose.yawRad, pose.pitchRad, fovYDeg, aspect, grid);
+            last = est.update(tCap, grid.data(), fovYDeg, aspect, mt);
+        }
+        // Enter pause menu: reset estimator so no pre-menu/menu frames survive.
+        est.reset();
+        const auto afterReset = est.current();
+        check(!afterReset.locked && !afterReset.sensValid && afterReset.motionEvents == 0,
+              "menu pause resets DelayEstimator completely");
+        // Resume after menu closes.
+        for (int ms = 1500; ms <= 2950; ms += 33) {
+            const double tCap = ms * 0.001;
+            const AngleDelta pose = mt.queryDeltaBetween(0.0, tCap - trueDelayMs * 0.001);
+            renderSyntheticGrid(pose.yawRad, pose.pitchRad, fovYDeg, aspect, grid);
+            last = est.update(tCap, grid.data(), fovYDeg, aspect, mt);
+        }
+        const double errMs = std::fabs(last.delayMs - trueDelayMs);
+        std::cout << "  post-menu resume: true=" << trueDelayMs << " ms -> est=" << last.delayMs
+                  << " ms (err=" << errMs << " ms, conf=" << last.confidence << ")\n";
+        check(last.locked && errMs <= 8.0, "post-menu resume cleanly re-locks without poisoning");
+    }
+
+    // Exercise the actual sampling gate, including a latency step while asleep.
+    {
+        auto tracker = std::make_unique<MouseTracker>();
+        tracker->setDegPerCount(0.05);
+        DelayEstimator est;
+        std::array<float,DelayEstimator::kGridPixels> grid{};
+        unsigned skipped = 0;
+        bool woke = false;
+        for (int ms=1; ms<=5200; ++ms) {
+            const double t = ms*0.001;
+            tracker->injectSample(t,int(std::lround(4*std::sin(t*13)+3*std::cos(t*21))),
+                                    int(std::lround(3*std::cos(t*9)+2*std::sin(t*18))));
+            if (ms<250 || ms%33) continue;
+            if (!est.wantsProbe(t)) { ++skipped; continue; }
+            if (skipped) woke = true;
+            const auto pose = tracker->queryDeltaBetween(0,t-(ms<1100 ? 0.067 : 0.112));
+            renderSyntheticGrid(pose.yawRad,pose.pitchRad,fovYDeg,aspect,grid);
+            est.update(t,grid.data(),fovYDeg,aspect,*tracker);
+        }
+        const auto result = est.current();
+        std::cout << "  monitor skipped=" << skipped << " delay after step=" << result.delayMs << " ms\n";
+        check(skipped>=25 && woke,"calibration sleeps and wakes for adjacent captures");
+        check(result.locked && std::abs(result.delayMs-112)<9,"monitor tracks delay step after waking");
+        for (int i=1;i<=5;++i) est.wantsProbe(5.181+i*0.012);
+        check(!est.current().locked,"sustained cadence change forces reacquisition");
+    }
+
+    // 9. Monitor Hz VRR cap sanity checks (Test 11).
+    {
+        const double c60 = open_reflex::LatencyPacer::vrrCap(60.0);
+        const double c144 = open_reflex::LatencyPacer::vrrCap(144.0);
+        const double c240 = open_reflex::LatencyPacer::vrrCap(240.0);
+        check(c60 > 55.0 && c60 < 60.0, "vrrCap(60) gives sane headroom");
+        check(c144 > 135.0 && c144 < 144.0, "vrrCap(144) gives sane headroom");
+        check(c240 > 220.0 && c240 < 240.0, "vrrCap(240) gives sane headroom");
+        check(open_reflex::LatencyPacer::vrrCap(0.0) == 0.0 &&
+              open_reflex::LatencyPacer::vrrCap(-60.0) == 0.0 &&
+              open_reflex::LatencyPacer::vrrCap(std::numeric_limits<double>::quiet_NaN()) == 0.0,
+              "vrrCap rejects invalid rates");
+    }
+
+    // 10. Scored window matching (Test 12): never let Explorer/browsers beat the real game exe.
+    {
+        const std::vector<WindowMatchCandidate> list = {
+            {L"ULTRAKILL - File Explorer", L"explorer.exe", L"CabinetWClass", 1920, 1080, false},
+            {L"ULTRAKILL", L"ULTRAKILL.exe", L"UnityWndClass", 1920, 1080, false},
+        };
+        check(selectBestWindowIndex(list, L"ULTRAKILL") == 1,
+              "window matcher prefers ULTRAKILL.exe over ULTRAKILL - File Explorer");
+
+        const std::vector<WindowMatchCandidate> substrList = {
+            {L"ULTRAKILL - File Explorer", L"explorer.exe", L"CabinetWClass", 2560, 1440, false},
+            {L"ULTRAKILL: Prelude", L"mygame.exe", L"UnityWndClass", 1280, 720, false},
+        };
+        check(selectBestWindowIndex(substrList, L"ULTRAKILL") == 1,
+              "window matcher deprioritizes explorer.exe even when larger");
+
+        const std::vector<WindowMatchCandidate> minList = {
+            {L"ULTRAKILL: Splash", L"launcher.exe", L"Splash", 1920, 1080, true},
+            {L"ULTRAKILL: Game", L"launcher.exe", L"Game", 1280, 720, false},
+        };
+        check(selectBestWindowIndex(minList, L"ULTRAKILL") == 1,
+              "window matcher prefers non-minimized window over minimized match");
+
+        const std::vector<WindowMatchCandidate> areaList = {
+            {L"MyGame Helper", L"mygame_helper.exe", L"Helper", 400, 300, false},
+            {L"MyGame", L"mygame_bin.exe", L"Main", 1920, 1080, false},
+        };
+        check(selectBestWindowIndex(areaList, L"MyGame") == 1,
+              "window matcher prefers exact title + larger window over helper");
+
+        check(selectBestWindowIndex(list, L"NonExistentGame") == -1,
+              "window matcher returns -1 when no window matches");
+    }
+
+    // Exercise the live swapchain command path without capturing the desktop.
+    for (bool graphics : {false,true}) {
+        constexpr unsigned w = 320, h = 180;
+        HWND window = CreateWindowExW(WS_EX_NOACTIVATE,L"STATIC",L"Overlay fixture",
+            WS_POPUP,0,0,w,h,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+        RotOverlayDx12 live;
+        bool ok = window && live.init(window,w,h,lowPower,graphics) && live.directRtv()==graphics;
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = w; desc.Height = h; desc.MipLevels = desc.DepthOrArraySize = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        Microsoft::WRL::ComPtr<ID3D12Resource> frame;
+        ok = ok && SUCCEEDED(live.device()->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
+                         D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&frame)));
+        OverlaySettings quality;
+        quality.preset = OverlayPreset::Quality;
+        quality.profileGpu = quality.cubic = true;
+        std::array<float,DelayEstimator::kGridPixels> luma{};
+        double stamp = 0;
+        for (int i=0; ok && i<4; ++i) {
+            const double t = 1+i*0.02;
+            ok = live.waitForFrame() && live.renderAndPresent(frame.Get(),D3D12_RESOURCE_STATE_COMMON,
+                 w,h,dBig,quality,false,true,t) && !live.submissionFailed() && live.waitGpu(2000);
+            RotOverlayDx12::GpuTimes gpu{};
+            ok = ok && live.pollGpuTimes(gpu) && gpu.warp>0 && gpu.fill>0 && gpu.mask>0 && gpu.probe>0;
+            // Leave slots 1 and 0 pending together, then drain by fence.
+            if (ok && i!=1) {
+                if (i==2) ok = live.pollLumaProbe(luma.data(),stamp) && stamp==1.02;
+                ok = ok && live.pollLumaProbe(luma.data(),stamp) && stamp==t;
+            }
+        }
+        if (!ok) std::cerr << "swapchain fixture: " << live.lastError() << "\n";
+        check(ok && !live.droppedProbes(),graphics ? "RTV GPU timestamps and wrapped probe readback" :
+                                                   "compute GPU timestamps and wrapped probe readback");
+        live.shutdown();
+        if (window) DestroyWindow(window);
+    }
     std::cout << "\nrot_overlay selftest: " << passed << " passed, " << failed << " failed.\n";
     return failed == 0 ? 0 : 1;
 }
@@ -526,6 +1308,8 @@ void printHelp()
 {
     std::cout << "open-framewarp-overlay — Zero-injection pure-rotation Frame Warp overlay\n\n"
               << "Usage:\n"
+              << "  open-framewarp-overlay                       (interactive window picker)\n"
+              << "  open-framewarp-overlay --pick                (explicit interactive picker)\n"
               << "  open-framewarp-overlay --list-windows\n"
               << "  open-framewarp-overlay --window <title-substr> [options]\n"
               << "  open-framewarp-overlay --selftest [--igpu]\n"
@@ -533,6 +1317,8 @@ void printHelp()
               << "Options:\n"
               << "  --fov <deg>          Vertical FOV (default 70)\n"
               << "  --sens <deg/count>   Degrees per raw mouse count (default 0.022)\n"
+              << "  --auto-sens          Auto-apply yaw sensitivity estimate when auto-delay is locked\n"
+              << "  --max-warp-deg <deg> Maximum rotation warp angle clamp (default 12)\n"
               << "  --overscan <factor>  Zoom overscan >= 1.0 to hide edges (default 1.02)\n"
               << "  --crosshair <px>     Center crosshair lock radius (default 12, 0=off)\n"
               << "  --hud-bottom <px>    Lock bottom N pixels (default 0)\n"
@@ -540,92 +1326,171 @@ void printHelp()
               << "  --decay-ms <ms>      Leaky high-pass decay tau in ms (default 45)\n"
               << "  --delay-locked       Start in delay-locked ring mode (default leaky)\n"
               << "  --auto-delay         Enable optical-flow auto delay estimation (implies delay-locked)\n"
-              << "  --max-fps <N>        Overlay FPS cap (default: display Hz; 0 = uncapped)\n"
-              << "  --vrr-hz <Hz>        Leave headroom below a known VRR ceiling\n"
+              << "  --max-fps <N>        Overlay FPS cap (default: auto VRR cap from target monitor Hz; 0 = uncapped)\n"
+              << "  --vrr-hz <Hz>        Override target VRR ceiling Hz\n"
               << "  --precise-pacing     Spin for the last 0.5 ms of each timer wait\n"
+              << "  --config <path>      Override INI profile path (default: next to exe)\n"
+              << "  --no-config          Disable loading and saving INI profiles\n"
+              << "  --save               Save active settings to the game's INI profile on start\n"
               << "  --scrgb / --sdr      Override automatic HDR desktop detection\n"
+              << "  --preset <name>      performance (default), balanced, quality\n"
+              << "  --sampling <mode>    linear or cubic (5 taps)\n"
+              << "  --edge-budget <pct>  Projected overhang 0-12% (default 6, 0 disables)\n"
+              << "  --view <mode>        normal, split, hud, edges, fill (F7 cycles)\n"
               << "  --static-hud         Detect stable HUD pixels across three captures\n"
               << "  --compute-copy       Use compute + CopyResource instead of direct RTV shader\n"
               << "  --debug-probe        Print per-probe luma/events/frame-time diagnostics\n"
               << "  --black-borders      Leave exposed edges black instead of edge-clamp\n"
               << "  --invert-y           Invert vertical pitch\n"
+              << "  --follow-lsfg        Capture Lossless Scaling output window (requires LSFG Capture API = WGC)\n"
+              << "  --allow-capture      Allow external screen recorders / benchmarks to capture the overlay\n"
               << "  --igpu               Prefer low-power/integrated GPU\n\n"
               << "Hotkeys:\n"
               << "  F8 toggle warp | F9 toggle crosshair lock | F10 leaky <-> delay-locked | F11 auto-delay\n"
-              << "  [ / ] FOV -/+ 5 deg | - / = decay or delay -/+ 5 ms | Ctrl+Shift+Q quit\n";
+              << "  F12 start/finish 360-deg sensitivity calibration (Esc cancels)\n"
+              << "  [ / ] FOV -/+ 5 deg | - / = decay or delay -/+ 5 ms | Ctrl+C or Ctrl+Shift+Q quit\n";
 }
 
 } // namespace
 
 int main(int argc, char** argv)
 {
-    // Opt into physical pixels so DWM never stretches a 1536x864 logical window by 1.25x on scaled displays.
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
         SetProcessDPIAware();
     }
+    SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     bool listWindows = false;
     bool selftest = false;
     bool smoke = false;
+    bool forcePick = false;
     double smokeSec = 3.0;
     bool lowPower = false;
     std::wstring targetSubstr;
-    OverlaySettings cfg{};
-    double sensDeg = 0.022;
-    double delayMs = 33.0;
+
+    bool cliSetFov = false, cliSetSens = false, cliSetOverscan = false;
+    bool cliSetDelayMs = false, cliSetDelayLocked = false, cliSetVrrHz = false;
+    bool cliSetMaxFps = false, cliSetStaticHud = false, cliSetInvertY = false;
+    bool cliSetMaxWarpDeg = false;
+
+    double cliFov = 70.0;
+    double cliSens = 0.022;
+    double cliOverscan = 1.02;
+    double cliDelayMs = 33.0;
     double decayMs = 45.0;
-    bool delayLocked = false;
+    bool cliDelayLocked = false;
     bool autoDelay = false;
+    bool autoSens = false;
     bool debugProbe = false;
     bool preferDirectRtv = true;
-    double maxFps = -1; // -1 = auto display refresh rate, 0 = uncapped
-    double vrrCap = 0;
+    double cliMaxFps = -1.0;
+    double cliVrrHz = 0.0;
     bool precisePacing = false;
+    bool followLsfg = false;
     bool allowCapture = false;
     int colorOverride = -1;
-    bool invertY = false;
+    bool cliInvertY = false;
+    bool cliStaticHud = false;
+    bool explicitSampling = false, explicitPreset = false, explicitBudget = false;
+    double cliMaxWarpDeg = 12.0;
+    bool noConfig = false;
+    bool saveOnStart = false;
+    std::wstring customConfigPath;
+
+    OverlaySettings cfg{};
+    cfg.edgeBudget = 0.06;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--help" || a == "-h") { printHelp(); return 0; }
         else if (a == "--list-windows") listWindows = true;
         else if (a == "--selftest") selftest = true;
+        else if (a == "--pick") forcePick = true;
         else if (a == "--smoke") {
             smoke = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') smokeSec = std::max(0.5, std::atof(argv[++i]));
         }
         else if (a == "--window" && i + 1 < argc) targetSubstr = utf8ToWide(argv[++i]);
-        else if (a == "--fov" && i + 1 < argc) cfg.fovYDeg = std::clamp(std::atof(argv[++i]), 20.0, 140.0);
-        else if (a == "--sens" && i + 1 < argc) sensDeg = std::max(0.0001, std::atof(argv[++i]));
-        else if (a == "--overscan" && i + 1 < argc) cfg.overscan = std::clamp(std::atof(argv[++i]), 1.0, 1.25);
+        else if (a == "--fov" && i + 1 < argc) { cliFov = std::clamp(std::atof(argv[++i]), 20.0, 140.0); cliSetFov = true; }
+        else if (a == "--sens" && i + 1 < argc) { cliSens = std::clamp(std::atof(argv[++i]), 0.0001, 10.0); cliSetSens = true; }
+        else if (a == "--auto-sens") autoSens = true;
+        else if (a == "--max-warp-deg" && i + 1 < argc) { cliMaxWarpDeg = std::clamp(std::atof(argv[++i]), 0.5, 45.0); cliSetMaxWarpDeg = true; }
+        else if (a == "--overscan" && i + 1 < argc) { cliOverscan = std::clamp(std::atof(argv[++i]), 1.0, 1.25); cliSetOverscan = true; }
         else if (a == "--crosshair" && i + 1 < argc) cfg.crosshairRadiusPx = std::max(0.0, std::atof(argv[++i]));
         else if (a == "--hud-bottom" && i + 1 < argc) cfg.hudBottomPx = static_cast<uint32_t>(std::max(0, std::atoi(argv[++i])));
-        else if (a == "--delay-ms" && i + 1 < argc) delayMs = std::clamp(std::atof(argv[++i]), 0.0, 250.0);
+        else if (a == "--delay-ms" && i + 1 < argc) { cliDelayMs = std::clamp(std::atof(argv[++i]), 0.0, 250.0); cliSetDelayMs = true; }
         else if (a == "--decay-ms" && i + 1 < argc) decayMs = std::clamp(std::atof(argv[++i]), 5.0, 500.0);
-        else if (a == "--delay-locked") delayLocked = true;
-        else if (a == "--auto-delay") { autoDelay = true; delayLocked = true; }
+        else if (a == "--delay-locked") { cliDelayLocked = true; cliSetDelayLocked = true; }
+        else if (a == "--auto-delay") { autoDelay = true; cliDelayLocked = true; cliSetDelayLocked = true; }
         else if (a == "--max-fps" && i + 1 < argc) {
-            maxFps = std::max(0.0, std::atof(argv[++i]));
-            if (maxFps > 0) maxFps = std::clamp(maxFps, 1.0, 10000.0);
+            cliMaxFps = std::max(0.0, std::atof(argv[++i]));
+            if (cliMaxFps > 0.0) cliMaxFps = std::clamp(cliMaxFps, 1.0, 10000.0);
+            cliSetMaxFps = true;
         }
         else if (a == "--vrr-hz" && i + 1 < argc) {
             const double hz = std::atof(argv[++i]);
-            if (hz < 1 || hz > 10000 || !std::isfinite(hz)) return 1;
-            vrrCap = open_reflex::LatencyPacer::vrrCap(hz);
+            if (hz < 1.0 || hz > 10000.0 || !std::isfinite(hz)) {
+                std::cerr << "Invalid --vrr-hz value (expected 1..10000)\n";
+                return 1;
+            }
+            cliVrrHz = hz;
+            cliSetVrrHz = true;
         }
+        else if (a == "--config" && i + 1 < argc) customConfigPath = utf8ToWide(argv[++i]);
+        else if (a == "--no-config") noConfig = true;
+        else if (a == "--save") saveOnStart = true;
         else if (a == "--precise-pacing") precisePacing = true;
+        else if (a == "--follow-lsfg") followLsfg = true;
         else if (a == "--allow-capture") allowCapture = true;
         else if (a == "--scrgb") colorOverride = 1;
-        else if (a == "--static-hud") cfg.staticHud = true;
+        else if (a == "--preset" && i+1 < argc) {
+            const std::string name = argv[++i];
+            explicitPreset = true;
+            if (name == "performance") cfg.preset = OverlayPreset::Performance;
+            else if (name == "balanced") cfg.preset = OverlayPreset::Balanced;
+            else if (name == "quality") cfg.preset = OverlayPreset::Quality;
+            else { std::cerr << "Invalid preset\n"; return 2; }
+        }
+        else if (a == "--view" && i+1 < argc) {
+            const std::string name = argv[++i];
+            if (name == "normal") cfg.view = DebugView::Normal;
+            else if (name == "split") cfg.view = DebugView::Split;
+            else if (name == "hud") cfg.view = DebugView::Hud;
+            else if (name == "edges") cfg.view = DebugView::Edges;
+            else if (name == "fill") cfg.view = DebugView::Fill;
+            else { std::cerr << "Invalid debug view\n"; return 2; }
+        }
+        else if (a == "--sampling" && i+1 < argc) {
+            const std::string name = argv[++i];
+            if (name != "linear" && name != "cubic") { std::cerr << "Invalid sampling mode\n"; return 2; }
+            explicitSampling = true;
+            cfg.cubic = name == "cubic";
+        }
+        else if (a == "--edge-budget" && i+1 < argc) {
+            char* end = nullptr;
+            const double value = std::strtod(argv[++i], &end);
+            if (end == argv[i] || *end || !std::isfinite(value) || value < 0 || value > 12) {
+                std::cerr << "Edge budget must be 0 to 12 percent\n"; return 2;
+            }
+            explicitBudget = true;
+            cfg.edgeBudget = value/100;
+        }
+        else if (a == "--static-hud") { cliStaticHud = true; cliSetStaticHud = true; }
         else if (a == "--sdr") colorOverride = 0;
         else if (a == "--compute-copy") preferDirectRtv = false;
         else if (a == "--debug-probe") debugProbe = true;
         else if (a == "--black-borders") cfg.clampBorder = false;
-        else if (a == "--invert-y") invertY = true;
+        else if (a == "--invert-y") { cliInvertY = true; cliSetInvertY = true; }
         else if (a == "--igpu") lowPower = true;
+        else if (a == "--view" || a == "--preset" || a == "--edge-budget" || a == "--sampling") {
+            std::cerr << "Missing value for " << a << "\n";
+            return 2;
+        }
     }
 
+
+    cfg.profileGpu = debugProbe;
     if (selftest) {
         return runSelftest(lowPower);
     }
@@ -634,31 +1499,115 @@ int main(int argc, char** argv)
     if (listWindows) {
         std::cout << "Capturable windows (" << windows.size() << "):\n";
         for (const auto& w : windows) {
-            std::cout << "  [" << w.width << "x" << w.height << "] " << wideToUtf8(w.title) << "\n";
+            const std::wstring exe = resolveWindowExeBasename(w.hwnd);
+            std::cout << "  [" << w.width << "x" << w.height << "] ";
+            if (!exe.empty()) std::cout << wideToUtf8(exe) << " — ";
+            std::cout << wideToUtf8(w.title) << "\n";
         }
         return 0;
     }
 
     HWND targetHwnd = nullptr;
     std::wstring targetTitle;
-    if (!targetSubstr.empty()) {
-        for (const auto& w : windows) {
-            if (containsCaseInsensitive(w.title, targetSubstr)) {
-                targetHwnd = w.hwnd;
-                targetTitle = w.title;
-                break;
-            }
+    if (!targetSubstr.empty() && !forcePick) {
+        const DWORD selfPid = GetCurrentProcessId();
+        std::vector<size_t> origIndices;
+        std::vector<WindowMatchCandidate> candidates;
+        origIndices.reserve(windows.size());
+        candidates.reserve(windows.size());
+        for (size_t i = 0; i < windows.size(); ++i) {
+            const auto& w = windows[i];
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w.hwnd, &pid);
+            if (pid == selfPid) continue;
+            origIndices.push_back(i);
+            candidates.push_back(WindowMatchCandidate{
+                w.title,
+                resolveWindowExeBasename(w.hwnd),
+                getWindowClassNameStr(w.hwnd),
+                w.width,
+                w.height,
+                IsIconic(w.hwnd) != FALSE,
+            });
         }
-        if (!targetHwnd) {
-            std::wcerr << L"No capturable window matched: " << targetSubstr << L"\n";
+        const int picked = selectBestWindowIndex(candidates, targetSubstr);
+        if (picked < 0) {
+            std::cerr << "No capturable window matched '" << wideToUtf8(targetSubstr)
+                      << "'. Ensure the game is running, not minimized, and use --list-windows to inspect titles.\n";
             return 1;
         }
-    } else if (smoke && !windows.empty()) {
+        const auto& chosen = windows[origIndices[static_cast<size_t>(picked)]];
+        targetHwnd = chosen.hwnd;
+        targetTitle = chosen.title;
+    } else if (smoke && !forcePick && !windows.empty()) {
         targetHwnd = windows.front().hwnd;
         targetTitle = windows.front().title;
+    } else if (isInteractiveStdin()) {
+        std::vector<WindowEntry> filtered;
+        const int idx = pickWindowInteractive(windows, filtered);
+        if (idx < 0) return 0;
+        targetHwnd = filtered[static_cast<size_t>(idx)].hwnd;
+        targetTitle = filtered[static_cast<size_t>(idx)].title;
     } else {
         printHelp();
         return 1;
+    }
+
+    // Load per-game INI profile and merge with precedence: CLI > INI > built-in defaults.
+    const std::wstring configPath = customConfigPath.empty() ? defaultConfigPath() : customConfigPath;
+    const std::string profileSection = resolveProfileSection(targetHwnd, targetTitle);
+    GameProfile iniProfile{};
+    bool iniFound = false;
+    if (!noConfig) {
+        loadGameProfile(configPath, profileSection, iniProfile, &iniFound);
+        if (iniFound) {
+            std::cout << "[profile] Loaded [" << profileSection << "] from "
+                      << wideToUtf8(configPath) << "\n";
+        }
+    }
+
+    cfg.fovYDeg   = resolveSetting(cliSetFov, cliFov, iniProfile.fov, 70.0);
+    double sensDeg = resolveSetting(cliSetSens, cliSens, iniProfile.sens, 0.022);
+    double delayMs = resolveSetting(cliSetDelayMs, cliDelayMs, iniProfile.delayMs, 33.0);
+    bool delayLocked = resolveSetting(cliSetDelayLocked, cliDelayLocked, iniProfile.delayLocked, false);
+    if (autoDelay) delayLocked = true;
+    cfg.overscan  = resolveSetting(cliSetOverscan, cliOverscan, iniProfile.overscan, 1.02);
+    if (!explicitPreset && iniProfile.preset) {
+        if (*iniProfile.preset == "balanced") cfg.preset = OverlayPreset::Balanced;
+        if (*iniProfile.preset == "quality") cfg.preset = OverlayPreset::Quality;
+    }
+    if (!explicitSampling)
+        cfg.cubic = !explicitPreset && iniProfile.cubic ? *iniProfile.cubic : cfg.preset != OverlayPreset::Performance;
+    if (!explicitBudget && iniProfile.edgeBudget) cfg.edgeBudget = *iniProfile.edgeBudget/100;
+    const char* presetName = cfg.preset == OverlayPreset::Quality ? "quality" :
+                             cfg.preset == OverlayPreset::Balanced ? "balanced" : "performance";
+    cfg.staticHud = resolveSetting(cliSetStaticHud, cliStaticHud, iniProfile.staticHud, false);
+    bool invertY  = resolveSetting(cliSetInvertY, cliInvertY, iniProfile.invertY, false);
+    double maxWarpDeg = resolveSetting(cliSetMaxWarpDeg, cliMaxWarpDeg, iniProfile.maxWarpDeg, 12.0);
+
+    const double detectedMonitorHz = detectMonitorRefreshHz(targetHwnd);
+    double vrrHz = 0.0;
+    double maxFps = 0.0;
+    if (cliSetMaxFps) {
+        maxFps = cliMaxFps;
+        if (cliSetVrrHz || iniProfile.vrrHz.has_value()) {
+            vrrHz = cliSetVrrHz ? cliVrrHz : *iniProfile.vrrHz;
+            const double cap = open_reflex::LatencyPacer::vrrCap(vrrHz);
+            if (cap > 0.0 && maxFps > 0.0) maxFps = std::min(maxFps, cap);
+        }
+    } else if (cliSetVrrHz) {
+        vrrHz = cliVrrHz;
+        maxFps = open_reflex::LatencyPacer::vrrCap(vrrHz);
+    } else if (iniProfile.vrrHz.has_value()) {
+        vrrHz = *iniProfile.vrrHz;
+        maxFps = open_reflex::LatencyPacer::vrrCap(vrrHz);
+    } else {
+        vrrHz = detectedMonitorHz;
+        maxFps = open_reflex::LatencyPacer::vrrCap(detectedMonitorHz);
+    }
+
+    if (IsIconic(targetHwnd)) {
+        std::cout << "[overlay] Target window is minimized — waiting for restore...\n";
     }
 
     RECT wr{};
@@ -677,19 +1626,30 @@ int main(int argc, char** argv)
                                        WS_POPUP | WS_VISIBLE, wr.left, wr.top, initW, initH,
                                        nullptr, nullptr, wc.hInstance, nullptr);
     if (!overlayHwnd) {
-        std::cerr << "CreateWindowExW failed\n";
+        std::cerr << "CreateWindowExW failed (" << GetLastError() << ")\n";
         return 1;
     }
     SetLayeredWindowAttributes(overlayHwnd, 0, 255, LWA_ALPHA);
-    // Exclude our own overlay from monitor-level captures by default so screen recorders never see it.
-    // Opt-in --allow-capture is used only for external DXGI OutputDuplication pixel-latency benchmarks
-    // (WGC uses CreateForWindow(targetHwnd), which captures only the game window, never the overlay).
     if (!allowCapture && !SetWindowDisplayAffinity(overlayHwnd, WDA_EXCLUDEFROMCAPTURE)) {
         std::cerr << "Warning: SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (" << GetLastError() << ")\n";
     }
 
     RotOverlayDx12 dx;
     WgcCapture capture;
+    HWND captureHwnd = targetHwnd;
+    bool warnedLsfgExcluded = false;
+    double lastLsfgCheck = -10.0;
+    if (followLsfg) {
+        bool lsfgExcluded = false;
+        if (HWND lsfg = findLosslessScalingOutput(targetHwnd, overlayHwnd, lsfgExcluded)) {
+            captureHwnd = lsfg;
+            std::cout << "[lsfg] Attached to Lossless Scaling output window (aff=0)\n";
+        } else if (lsfgExcluded) {
+            std::cout << "[hint] Lossless Scaling output has WDA_EXCLUDEFROMCAPTURE (Capture API = DXGI). "
+                         "Switch LSFG Capture API to WGC to warp on top of LSFG.\n";
+            warnedLsfgExcluded = true;
+        }
+    }
     bool desktopHdr = colorOverride < 0 ? hdrDesktop(targetHwnd, false) : colorOverride == 1;
     bool scRgb = false;
     auto startPipeline = [&](uint32_t width, uint32_t height) {
@@ -699,8 +1659,9 @@ int main(int argc, char** argv)
                 std::cerr << "DX12 init failed: " << dx.lastError() << "\n";
                 return false;
             }
-            if (capture.start(targetHwnd, dx.device(), dx.adapterLuid(), hdr)) return true;
-            std::cerr << "WGC capture failed: " << capture.lastError() << "\n";
+            if (capture.start(captureHwnd, dx.device(), dx.adapterLuid(), hdr)) return true;
+            std::cerr << "WGC capture failed: " << capture.lastError()
+                      << " (check that the window is not minimized or protected by DRM)\n";
             return false;
         };
         if (start(desktopHdr)) return true;
@@ -708,67 +1669,137 @@ int main(int argc, char** argv)
         std::cerr << "Retrying with SDR capture and output\n";
         return start(false);
     };
-    if (!startPipeline(initW, initH)) {
+    if (!startPipeline(static_cast<uint32_t>(initW), static_cast<uint32_t>(initH))) {
         DestroyWindow(overlayHwnd);
         return 1;
     }
 
-    MouseTracker mouse;
+    auto mousePtr = std::make_unique<MouseTracker>();
+    auto& mouse = *mousePtr;
     mouse.setDegPerCount(sensDeg);
     mouse.setDelayMs(delayMs);
     mouse.setDecayMs(decayMs);
     mouse.setDelayLocked(delayLocked);
+    mouse.setMaxWarpDeg(maxWarpDeg);
     mouse.setInvertY(invertY);
     if (!mouse.start()) {
-        std::cerr << "Failed to register overlay raw mouse input\n";
+        std::cerr << "Failed to register raw mouse input\n";
         capture.stop();
         dx.shutdown();
         DestroyWindow(overlayHwnd);
         return 1;
     }
 
-    if (vrrCap > 0) maxFps = maxFps > 0 ? std::min(maxFps, vrrCap) : vrrCap;
-    if (maxFps < 0) {
-        DEVMODEW dm{};
-        dm.dmSize = sizeof(dm);
-        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency >= 30) {
-            maxFps = static_cast<int>(dm.dmDisplayFrequency);
+    auto buildCurrentProfile = [&]() -> GameProfile {
+        GameProfile p{};
+        p.fov = cfg.fovYDeg;
+        p.sens = mouse.degPerCount();
+        p.delayMs = mouse.delayMs();
+        p.delayLocked = mouse.delayLocked();
+        if (vrrHz >= 1.0) p.vrrHz = vrrHz;
+        p.overscan = cfg.overscan;
+        p.staticHud = cfg.staticHud;
+        p.preset = presetName;
+        p.cubic = cfg.cubic;
+        p.edgeBudget = cfg.edgeBudget*100;
+        p.invertY = mouse.invertY();
+        p.maxWarpDeg = mouse.maxWarpDeg();
+        return p;
+    };
+
+    auto persistProfile = [&](const char* reason) {
+        if (noConfig) return;
+        if (saveGameProfile(configPath, profileSection, buildCurrentProfile())) {
+            std::cout << "[profile] Saved [" << profileSection << "] (" << reason << ") -> "
+                      << wideToUtf8(configPath) << "\n";
         } else {
-            maxFps = 144;
+            std::cerr << "[profile] Warning: failed to save " << wideToUtf8(configPath) << "\n";
+        }
+    };
+
+    if (saveOnStart && !noConfig) {
+        persistProfile("--save");
+    }
+
+    // Warm up DX12 PSOs, descriptor heap, work/history textures, and luma probe before paced loop
+    // to eliminate cold trial-0 latency spikes.
+    dx.warmup(cfg.staticHud || cfg.temporal(), static_cast<uint32_t>(initW), static_cast<uint32_t>(initH));
+
+    uint64_t presented = 0;
+    uint64_t lastPresentedCap = UINT64_MAX;
+    uint32_t lastCapW = 0, lastCapH = 0;
+    if (!IsIconic(targetHwnd)) {
+        const double warmDeadline = MouseTracker::nowSeconds() + 1.5;
+        while (!g_stopRequested.load(std::memory_order_relaxed) && IsWindow(targetHwnd) &&
+               MouseTracker::nowSeconds() < warmDeadline) {
+            ID3D12Resource* wsrc = nullptr;
+            uint32_t wsw = 0, wsh = 0;
+            uint64_t wcap = 0;
+            double wts = 0.0;
+            if (dx.waitForFrame() && capture.acquireLatestFrame(dx.queue(), &wsrc, &wsw, &wsh, &wcap, &wts)) {
+                const bool wsub = dx.renderAndPresent(wsrc, D3D12_RESOURCE_STATE_COMMON, wsw, wsh,
+                                                      AngleDelta{}, cfg, true, false, wts);
+                capture.releaseFrame(dx.queue(), wsub);
+                if (wsub) {
+                    dx.waitGpu(1000);
+                    lastPresentedCap = wcap;
+                    lastCapW = wsw;
+                    lastCapH = wsh;
+                    ++presented;
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
     }
+
     open_reflex::LatencyPacer pacer;
     pacer.configure({maxFps, 4});
     open_reflex::WindowsDeadline timer;
+    // Wait on the auto-reset WM_INPUT event with coarse millisecond timeout.
+    // On composited DWM desktops, a high-res waitable timer saturates the flip queue (~100-112 fps)
+    // and regressed live p50 latency from 12.96 ms -> 21.88 ms on 144 Hz ULTRAKILL; coarse idle waits
+    // keep DWM's queue empty while WM_INPUT still wakes immediately (<50 us) to re-warp.
     const auto nowNs = [] { return static_cast<uint64_t>(MouseTracker::nowSeconds() * 1e9); };
 
-    std::cout << "Overlay active on: " << wideToUtf8(targetTitle) << " (" << initW << "x" << initH << ")\n";
+    std::cout << "Overlay active on: " << wideToUtf8(targetTitle)
+              << " [" << profileSection << "] (" << initW << "x" << initH << ")\n";
     std::cout << "GPU: " << wideToUtf8(dx.adapterName())
+              << " | preset=" << presetName << " sampling=" << (cfg.cubic ? "cubic" : "linear")
+              << " edge=" << cfg.edgeBudget*100 << "%"
               << " | directRTV=" << (dx.directRtv() ? "Y" : "N")
               << " | zeroInterval=" << (capture.zeroInterval() ? "Y" : "N")
               << " | color=" << (scRgb ? "scRGB" : "SDR")
-              << " | maxFps=" << (maxFps > 0 ? std::to_string(maxFps) : std::string("uncapped"))
+              << " | monitorHz=" << profile_detail::formatDouble(detectedMonitorHz, 1)
+              << " | maxFps=" << formatFpsNumber(maxFps)
               << " | Mode: " << (delayLocked ? "delay-locked" : "leaky")
-              << " | FOV: " << cfg.fovYDeg << " | Ctrl+Shift+Q to quit\n";
+              << " | FOV: " << cfg.fovYDeg
+              << " | sens: " << profile_detail::formatDouble(sensDeg, 5)
+              << " | Ctrl+C or Ctrl+Shift+Q to quit\n";
 
-    bool pF8 = false, pF9 = false, pF10 = false, pF11 = false, pLb = false, pRb = false, pMinus = false, pPlus = false;
+    bool pF7 = false, pF8 = false, pF9 = false, pF10 = false, pF11 = false, pF12 = false, pEsc = false;
+    bool pLb = false, pRb = false, pMinus = false, pPlus = false;
     const double tStart = MouseTracker::nowSeconds();
     double lastStatus = tStart;
     double lastZCheck = tStart;
     double lastColorCheck = tStart;
+    double lastAutoSensApply = tStart;
+    bool warnedFullscreen = false;
+    bool warnedNoFrames = false;
     RECT lastWinRect = wr;
-    uint64_t presented = 0;
     uint64_t skipped = 0;
-    uint64_t lastPresentedCap = UINT64_MAX;
     uint64_t lastProbedCap = 0;
     uint64_t probeDispatched = 0;
     uint64_t probePolled = 0;
     uint64_t menuOpenFrames = 0;
     AngleDelta lastDelta{};
     bool lastPassthrough = false;
+    bool wasPaused = false;
     bool cfgDirty = true;
     double sumRenderUs = 0.0;
     uint64_t renderSamples = 0;
+    MouseTracker::History motionHistory;
+    std::vector<double> gpuMask, gpuFill, gpuWarp, gpuProbe;
     std::vector<double> captureAgeMs;
     std::vector<double> inputAgeMs;
     struct PresentTimes {
@@ -780,8 +1811,11 @@ int main(int argc, char** argv)
     std::array<PresentTimes, 256> displayPending{};
     std::vector<double> captureDisplayAgeMs;
     std::vector<double> inputDisplayAgeMs;
-    DelayEstimator delayEst;
-    float probeLuma[DelayEstimator::kGridPixels] = {};
+    auto delayEstPtr = std::make_unique<DelayEstimator>();
+    auto& delayEst = *delayEstPtr;
+    Turn360Calibrator calib;
+    auto probeLumaPtr = std::make_unique<float[]>(DelayEstimator::kGridPixels);
+    float* probeLuma = probeLumaPtr.get();
     const double savedCross = (cfg.crosshairRadiusPx > 0.0) ? cfg.crosshairRadiusPx : 12.0;
 
     bool overlayShown = true;
@@ -793,18 +1827,28 @@ int main(int argc, char** argv)
         }
         overlayShown = visible;
     };
+    if (IsIconic(targetHwnd)) {
+        setOverlayVisible(false);
+    }
+
+    uint64_t lastStatusPresented = presented;
+    mouse.resetWarpDelta();
+    pacer.reset();
 
     MSG msg{};
     bool running = true;
     int exitCode = 0;
-    while (running) {
+    while (running && !g_stopRequested.load(std::memory_order_relaxed)) {
         pacer.recordFrame(nowNs());
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) running = false;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (!IsWindow(targetHwnd)) break;
+        if (!IsWindow(targetHwnd)) {
+            std::cout << "[overlay] Target window closed — exiting cleanly.\n";
+            break;
+        }
 
         if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
             (GetAsyncKeyState('Q') & 0x8000)) {
@@ -815,6 +1859,13 @@ int main(int argc, char** argv)
             cfgDirty = true;
             std::cout << "[overlay] warp " << (cfg.enabled ? "ON" : "OFF") << "\n";
         }
+        if (keyJustPressed(VK_F7, pF7)) {
+            cfg.view = static_cast<DebugView>((static_cast<int>(cfg.view)+1)%5);
+            dx.invalidateHistory();
+            cfgDirty = true;
+            constexpr const char* names[]{"normal","split","hud","edges","fill"};
+            std::cout << "[overlay] view " << names[static_cast<unsigned>(cfg.view)] << "\n";
+        }
         if (keyJustPressed(VK_F9, pF9)) {
             cfg.crosshairRadiusPx = (cfg.crosshairRadiusPx > 0.0) ? 0.0 : savedCross;
             cfgDirty = true;
@@ -823,6 +1874,7 @@ int main(int argc, char** argv)
         if (keyJustPressed(VK_F10, pF10)) {
             const bool next = !mouse.delayLocked();
             mouse.setDelayLocked(next);
+            mouse.resetWarpDelta();
             cfgDirty = true;
             std::cout << "[overlay] mode -> " << (next ? "delay-locked" : "leaky") << "\n";
         }
@@ -830,13 +1882,45 @@ int main(int argc, char** argv)
             autoDelay = !autoDelay;
             if (autoDelay) {
                 delayEst.reset();
+                dx.discardPendingProbes();
                 mouse.setDelayLocked(true);
             }
             cfgDirty = true;
             std::cout << "[overlay] auto-delay " << (autoDelay ? "ON (delay-locked)" : "OFF") << "\n";
         }
+        if (keyJustPressed(VK_F12, pF12)) {
+            if (!calib.active()) {
+                calib.start(mouse.rawTotalDx());
+                std::cout << "[calib] Started 360-deg calibration: turn EXACTLY 360 deg in-game, then press F12 (Esc cancels).\n";
+            } else {
+                const auto res = calib.finish(mouse.rawTotalDx());
+                if (res.ok) {
+                    sensDeg = res.degPerCount;
+                    mouse.setDegPerCount(sensDeg);
+                    mouse.resetWarpDelta();
+                    delayEst.reset();
+                    dx.discardPendingProbes();
+                    cfgDirty = true;
+                    std::cout << "[calib] Done: " << res.counts << " counts/360 -> sens="
+                              << profile_detail::formatDouble(sensDeg, 6) << " deg/count\n";
+                    persistProfile("F12 calib");
+                } else {
+                    std::cout << "[calib] Invalid: " << (res.error ? res.error : "unknown error") << "\n";
+                }
+            }
+        }
+        if (keyJustPressed(VK_ESCAPE, pEsc) && calib.active()) {
+            calib.cancel();
+            std::cout << "[calib] Cancelled.\n";
+        }
+        const double oldFov = cfg.fovYDeg;
         if (keyJustPressed(VK_OEM_4, pLb)) { cfg.fovYDeg = std::max(20.0, cfg.fovYDeg - 5.0); cfgDirty = true; std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
         if (keyJustPressed(VK_OEM_6, pRb)) { cfg.fovYDeg = std::min(140.0, cfg.fovYDeg + 5.0); cfgDirty = true; std::cout << "[overlay] FOV=" << cfg.fovYDeg << "\n"; }
+        if (cfg.fovYDeg != oldFov) {
+            delayEst.reset();
+            dx.discardPendingProbes();
+            dx.invalidateHistory();
+        }
         if (keyJustPressed(VK_OEM_MINUS, pMinus)) {
             if (mouse.delayLocked()) { mouse.setDelayMs(std::max(0.0, mouse.delayMs() - 5.0)); std::cout << "[overlay] delay=" << mouse.delayMs() << " ms\n"; }
             else { mouse.setDecayMs(std::max(5.0, mouse.decayMs() - 5.0)); std::cout << "[overlay] decay=" << mouse.decayMs() << " ms\n"; }
@@ -848,62 +1932,154 @@ int main(int argc, char** argv)
             cfgDirty = true;
         }
 
-        // Only call SetWindowPos / ResizeBuffers when the target window actually moves or resizes,
-        // plus a lightweight z-order refresh every 0.5 s so DWM isn't hammered every frame.
         const double loopNow = MouseTracker::nowSeconds();
+        const bool targetMinimized = (IsIconic(targetHwnd) != FALSE);
+        const HWND fg = GetForegroundWindow();
+        const bool targetFocused = (fg == targetHwnd) || (fg == overlayHwnd);
+
+        if (followLsfg && loopNow - lastLsfgCheck >= 0.5) {
+            lastLsfgCheck = loopNow;
+            bool lsfgExcluded = false;
+            HWND lsfg = findLosslessScalingOutput(targetHwnd, overlayHwnd, lsfgExcluded);
+            if (lsfgExcluded && !warnedLsfgExcluded) {
+                std::cout << "[hint] Lossless Scaling output has WDA_EXCLUDEFROMCAPTURE (Capture API = DXGI). "
+                             "Switch LSFG Capture API to WGC to warp on top of LSFG.\n";
+                warnedLsfgExcluded = true;
+            }
+            HWND desiredCapture = lsfg ? lsfg : targetHwnd;
+            if (desiredCapture != captureHwnd) {
+                dx.waitGpu(1000);
+                capture.stop();
+                if (capture.start(desiredCapture, dx.device(), dx.adapterLuid(), scRgb)) {
+                    captureHwnd = desiredCapture;
+                    std::cout << "[lsfg] Capture source -> "
+                              << (lsfg ? "Lossless Scaling output (aff=0)" : "game window") << "\n";
+                    if (lsfg) {
+                        SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    }
+                } else {
+                    std::cerr << "[lsfg] Failed to switch capture source; reverting to game window.\n";
+                    captureHwnd = targetHwnd;
+                    capture.start(targetHwnd, dx.device(), dx.adapterLuid(), scRgb);
+                }
+                displayPending = {};
+                lastPresentedCap = UINT64_MAX;
+                lastProbedCap = 0;
+                lastCapW = lastCapH = 0;
+                dx.invalidateHistory();
+                delayEst.reset();
+                dx.discardPendingProbes();
+                mouse.resetWarpDelta();
+                pacer.reset();
+                cfgDirty = true;
+            }
+        }
+
+        // Track window geometry & HDR<->SDR transitions only while target is not minimized.
         RECT tr{};
-        if (getVisibleWindowRect(targetHwnd, tr)) {
+        if (!targetMinimized && getVisibleWindowRect(targetHwnd, tr)) {
+            const int tw = tr.right - tr.left;
+            const int th = tr.bottom - tr.top;
             if (colorOverride < 0 && loopNow - lastColorCheck >= 1.0) {
                 lastColorCheck = loopNow;
                 const bool hdr = hdrDesktop(targetHwnd, desktopHdr);
                 if (hdr != desktopHdr) {
                     desktopHdr = hdr;
-                    if (!dx.waitGpu(2000)) { exitCode = 1; break; }
-                    capture.stop();
-                    if (!startPipeline(std::max<LONG>(64, tr.right - tr.left),
-                                       std::max<LONG>(64, tr.bottom - tr.top))) {
+                    std::cout << "[overlay] Display color transition detected -> reinitializing for "
+                              << (hdr ? "scRGB" : "SDR") << "\n";
+                    if (!dx.waitGpu(2000)) {
+                        std::cerr << "[overlay] GPU drain timed out during HDR/SDR transition\n";
                         exitCode = 1;
                         break;
                     }
+                    capture.stop();
+                    const uint32_t rw = static_cast<uint32_t>(std::max<int>(64, tw));
+                    const uint32_t rh = static_cast<uint32_t>(std::max<int>(64, th));
+                    if (!startPipeline(rw, rh)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                        if (!startPipeline(rw, rh)) {
+                            exitCode = 1;
+                            break;
+                        }
+                    }
+                    dx.warmup(cfg.staticHud || cfg.temporal(), rw, rh);
                     std::cout << "[overlay] color=" << (scRgb ? "scRGB" : "SDR") << "\n";
                     displayPending = {};
                     lastPresentedCap = UINT64_MAX;
                     lastProbedCap = 0;
+                    lastCapW = lastCapH = 0;
                     delayEst.reset();
+                    dx.discardPendingProbes();
                     mouse.resetWarpDelta();
+                    pacer.reset();
                     cfgDirty = true;
                 }
             }
-            const bool rectChanged = (tr.left != lastWinRect.left || tr.top != lastWinRect.top ||
-                                      tr.right != lastWinRect.right || tr.bottom != lastWinRect.bottom);
-            if (rectChanged) {
-                const int tw = std::max<int>(64, tr.right - tr.left);
-                const int th = std::max<int>(64, tr.bottom - tr.top);
-                SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th,
-                             SWP_NOACTIVATE | (overlayShown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
-                if (dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th))) {
-                    lastWinRect = tr;
-                    displayPending = {};
+            if (tw >= 64 && th >= 64) {
+                const bool rectChanged = (tr.left != lastWinRect.left || tr.top != lastWinRect.top ||
+                                          tr.right != lastWinRect.right || tr.bottom != lastWinRect.bottom);
+                if (rectChanged) {
+                    SetWindowPos(overlayHwnd, HWND_TOPMOST, tr.left, tr.top, tw, th,
+                                 SWP_NOACTIVATE | (overlayShown ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+                    if (dx.resizeSwapchain(static_cast<uint32_t>(tw), static_cast<uint32_t>(th))) {
+                        lastWinRect = tr;
+                        displayPending = {};
+                        delayEst.reset();
+                        dx.discardPendingProbes();
+                        mouse.resetWarpDelta();
+                    }
+                    lastZCheck = loopNow;
+                    cfgDirty = true;
+                } else if (overlayShown && loopNow - lastZCheck >= 0.5) {
+                    SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    lastZCheck = loopNow;
                 }
-                lastZCheck = loopNow;
-                cfgDirty = true;
-            } else if (overlayShown && loopNow - lastZCheck >= 0.5) {
-                SetWindowPos(overlayHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                lastZCheck = loopNow;
             }
         }
 
         const bool menuOpen = isCursorVisible();
-        const bool passthrough = (!cfg.enabled || menuOpen);
-        // Hide the overlay completely while menus are open or warp is disabled so clicks and pixels go straight to the game.
-        if (passthrough && !smoke && !autoDelay) {
+        const bool statePaused = targetMinimized || (!smoke && (!targetFocused || menuOpen));
+        const bool passthrough = (!cfg.enabled || statePaused);
+
+        // Keep menus 100% click-through & SW_HIDE whenever cursor is visible, unfocused, minimized, or warp is off.
+        // Also cleanly reset DelayEstimator & discard stale in-flight probes so menu frames never poison the lock.
+        if (passthrough && !smoke) {
+            if (!wasPaused) {
+                dx.invalidateHistory();
+                delayEst.reset();
+                dx.discardPendingProbes();
+                mouse.resetWarpDelta();
+                wasPaused = true;
+            }
+            if (calib.active() && (targetMinimized || menuOpen)) {
+                calib.cancel();
+                std::cout << "[calib] Cancelled (menu opened or window minimized).\n";
+            }
             if (menuOpen) ++menuOpenFrames;
             setOverlayVisible(false);
             lastPassthrough = true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            std::this_thread::sleep_for(std::chrono::milliseconds(targetMinimized ? 50 : 8));
             continue;
         }
+        if (wasPaused) {
+            delayEst.reset();
+            dx.discardPendingProbes();
+            mouse.resetWarpDelta();
+            pacer.reset();
+            wasPaused = false;
+            cfgDirty = true;
+        }
         setOverlayVisible(true);
+
+        if (!warnedFullscreen && !targetMinimized && isLikelyExclusiveFullscreen(targetHwnd)) {
+            std::cout << "[hint] Game appears to be in exclusive fullscreen — switch to Borderless Windowed for best reliability.\n";
+            warnedFullscreen = true;
+        }
+        if (!warnedNoFrames && !targetMinimized && capture.capturedFrames() == 0 && (loopNow - tStart >= 2.5)) {
+            std::cout << "[hint] No frames captured yet — verify the game is not minimized or using exclusive fullscreen.\n";
+            warnedNoFrames = true;
+        }
 
         ID3D12Resource* src = nullptr;
         uint32_t sw = 0, sh = 0;
@@ -911,11 +2087,77 @@ int main(int argc, char** argv)
         double captureTimeSec = 0.0;
         bool waitedOnInput = false;
         if (dx.waitForFrame() && capture.acquireLatestFrame(dx.queue(), &src, &sw, &sh, &capNum, &captureTimeSec)) {
+            if (debugProbe) {
+                RotOverlayDx12::GpuTimes times{};
+                while (dx.pollGpuTimes(times)) {
+                    gpuMask.push_back(times.mask);
+                    gpuFill.push_back(times.fill);
+                    gpuWarp.push_back(times.warp);
+                    gpuProbe.push_back(times.probe);
+                }
+            }
+            if (lastCapW != 0 && (sw != lastCapW || sh != lastCapH)) {
+                dx.invalidateHistory();
+                delayEst.reset();
+                dx.discardPendingProbes();
+            }
+            lastCapW = sw;
+            lastCapH = sh;
+
+            if (autoDelay && !statePaused) {
+                double pTime = 0.0;
+                while (dx.pollLumaProbe(probeLuma, pTime)) {
+                    ++probePolled;
+                    const double aspect = (sh > 0) ? (static_cast<double>(sw) / static_cast<double>(sh)) : (16.0 / 9.0);
+                    const DelayEstimate est = delayEst.update(pTime, probeLuma, cfg.fovYDeg, aspect, mouse);
+                    if (est.locked) {
+                        mouse.setDelayMs(est.delayMs);
+                    }
+                    if (autoSens && est.lastReliableSec == pTime && est.sensValid && std::fabs(est.sensRatio - 1.0) >= 0.05 &&
+                        (loopNow - lastAutoSensApply >= 2.0)) {
+                        sensDeg = est.suggestedDegPerCount;
+                        mouse.setDegPerCount(sensDeg);
+                        mouse.resetWarpDelta();
+                        delayEst.reset();
+                        dx.discardPendingProbes();
+                        lastAutoSensApply = loopNow;
+                        cfgDirty = true;
+                        std::cout << "[auto-sens] Applied sens=" << profile_detail::formatDouble(sensDeg, 6)
+                                  << " deg/count (ratio=" << profile_detail::formatDouble(est.sensRatio, 3) << ")\n";
+                        persistProfile("auto-sens");
+                    }
+                    if (debugProbe && (probePolled <= 10 || (probePolled % 20 == 0))) {
+                        double lmin = probeLuma[0], lmax = probeLuma[0], lsum = 0.0;
+                        for (uint32_t i = 0; i < DelayEstimator::kGridPixels; ++i) {
+                            lmin = std::min(lmin, static_cast<double>(probeLuma[i]));
+                            lmax = std::max(lmax, static_cast<double>(probeLuma[i]));
+                            lsum += probeLuma[i];
+                        }
+                        std::cout << "[probe #" << probePolled << "] luma=[" << lmin << "," << lmax
+                                  << ",avg=" << (lsum / DelayEstimator::kGridPixels)
+                                  << "] ev=" << est.motionEvents
+                                  << " delay=" << est.delayMs << "ms conf=" << est.confidence
+                                  << " lock=" << (est.locked ? "Y" : "N");
+                        if (est.sensValid) {
+                            std::cout << " suggestSens=" << profile_detail::formatDouble(est.suggestedDegPerCount, 5);
+                        }
+                        std::cout << "\n";
+                    }
+                }
+            }
             if (menuOpen) ++menuOpenFrames;
             double reportTimeSec = 0.0;
+            const bool needProbe = autoDelay && !statePaused && capNum != lastProbedCap &&
+                                   delayEst.wantsProbe(captureTimeSec);
+            if (cfg.temporal() && captureTimeSec != dx.historyTime()) {
+                const double dt = mouse.delayMs()*0.001;
+                mouse.snapshotHistory(motionHistory);
+                cfg.frameMotion = dx.historyTime() > 0 && motionHistory.coversStart(dx.historyTime()-dt) ?
+                    motionHistory.queryDeltaBetween(dx.historyTime()-dt,captureTimeSec-dt) : AngleDelta{};
+            }
+            const double anchor = autoDelay && delayEst.current().locked ? captureTimeSec : 0.0;
             const AngleDelta delta = passthrough ? AngleDelta{} :
-                                      mouse.sampleWarpDelta(-1.0, debugProbe ? &reportTimeSec : nullptr);
-            const bool needProbe = autoDelay && !menuOpen && (capNum != lastProbedCap);
+                mouse.sampleWarpDelta(-1.0, debugProbe ? &reportTimeSec : nullptr, anchor);
             const bool unchanged = !cfgDirty && !needProbe && (capNum == lastPresentedCap) &&
                                    (passthrough == lastPassthrough) &&
                                    (std::fabs(delta.yawRad - lastDelta.yawRad) < 1e-6) &&
@@ -923,7 +2165,6 @@ int main(int argc, char** argv)
             if (unchanged) {
                 capture.releaseFrame(dx.queue(), false);
                 ++skipped;
-                // Wake immediately on the next WM_INPUT packet instead of sleeping blindly.
                 if (HANDLE ev = static_cast<HANDLE>(mouse.inputEvent())) {
                     waitedOnInput = (WaitForSingleObject(ev, 1) == WAIT_OBJECT_0);
                 } else if (!pacer.periodNs()) {
@@ -966,35 +2207,11 @@ int main(int argc, char** argv)
                     }
                 }
             }
-            if (autoDelay) {
-                double pTime = 0.0;
-                if (dx.pollLumaProbe(probeLuma, pTime)) {
-                    ++probePolled;
-                    const double aspect = (sh > 0) ? (static_cast<double>(sw) / static_cast<double>(sh)) : (16.0 / 9.0);
-                    const DelayEstimate est = delayEst.update(pTime, probeLuma, cfg.fovYDeg, aspect, mouse);
-                    if (est.locked) {
-                        mouse.setDelayMs(est.delayMs);
-                    }
-                    if (debugProbe && (probePolled <= 10 || (probePolled % 20 == 0))) {
-                        double lmin = probeLuma[0], lmax = probeLuma[0], lsum = 0.0;
-                        for (uint32_t i = 0; i < DelayEstimator::kGridPixels; ++i) {
-                            lmin = std::min(lmin, static_cast<double>(probeLuma[i]));
-                            lmax = std::max(lmax, static_cast<double>(probeLuma[i]));
-                            lsum += probeLuma[i];
-                        }
-                        std::cout << "[probe #" << probePolled << "] luma=[" << lmin << "," << lmax
-                                  << ",avg=" << (lsum / DelayEstimator::kGridPixels)
-                                  << "] ev=" << est.motionEvents
-                                  << " delay=" << est.delayMs << "ms conf=" << est.confidence
-                                  << " lock=" << (est.locked ? "Y" : "N") << "\n";
-                    }
-                }
-            }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         if (dx.submissionFailed()) {
-            std::cerr << "[overlay] " << dx.lastError() << "\n";
+            std::cerr << "[overlay] GPU submission error: " << dx.lastError() << "\n";
             exitCode = 1;
             break;
         }
@@ -1018,23 +2235,44 @@ int main(int argc, char** argv)
 
         const double now = MouseTracker::nowSeconds();
         if (now - lastStatus >= 1.0) {
-            std::cout << "[overlay] presented=" << presented
-                      << " captured=" << capture.capturedFrames()
-                      << " staticFrames=" << capture.staticFrames()
-                      << " mouseSamples=" << mouse.sampleCount();
+            const double elapsed = now - lastStatus;
+            const double fps = (elapsed > 0.0) ? (static_cast<double>(presented - lastStatusPresented) / elapsed) : 0.0;
+            lastStatusPresented = presented;
+            std::cout << "[overlay] fps=" << profile_detail::formatDouble(fps, 1)
+                      << " presented=" << presented
+                      << " cap=" << capture.capturedFrames()
+                      << " mode=" << (mouse.delayLocked() ? "lock" : "leaky")
+                      << " delay=" << profile_detail::formatDouble(mouse.delayMs(), 1) << "ms"
+                      << " sens=" << profile_detail::formatDouble(mouse.degPerCount(), 5)
+                      << " warp=" << (cfg.enabled ? "ON" : "OFF");
+            if (calib.active()) {
+                std::cout << " CALIB=" << calib.absCounts(mouse.rawTotalDx()) << "cnt";
+            }
             if (autoDelay) {
                 const auto est = delayEst.current();
-                std::cout << " autoDelay=" << est.delayMs << "ms(conf=" << est.confidence
-                          << ",lock=" << (est.locked ? "Y" : "N") << ")";
+                std::cout << " auto=" << (est.sleeping ? "monitor" : est.locked ? "LOCK" : "search")
+                          << "(" << profile_detail::formatDouble(est.confidence, 2) << ")";
+                if (est.locked) std::cout << " ageMs=" << profile_detail::formatDouble((now-est.lastReliableSec)*1000,1);
+                if (est.sensValid && std::fabs(est.sensRatio - 1.0) >= 0.08) {
+                    std::cout << " suggestSens=" << profile_detail::formatDouble(est.suggestedDegPerCount, 5);
+                }
             }
             if (debugProbe) {
                 const double avgUs = (renderSamples > 0) ? (sumRenderUs / renderSamples) : 0.0;
-                std::cout << " [dbg: skipped=" << skipped
+                std::cout << " [dbg: static=" << capture.staticFrames()
+                          << " superseded=" << capture.supersededFrames()
+                          << " mouse=" << mouse.sampleCount()
+                          << " skipped=" << skipped
                           << " menuFrames=" << menuOpenFrames
                           << " probeSent=" << probeDispatched
+                          << " dropped=" << dx.droppedProbes()
                           << " probeGot=" << probePolled
                           << " ev=" << delayEst.current().motionEvents
                           << " avgFrameMs=" << (avgUs / 1000.0);
+                printAgePercentiles("gpuMask",gpuMask);
+                printAgePercentiles("gpuFill",gpuFill);
+                printAgePercentiles("gpuWarp",gpuWarp);
+                printAgePercentiles("gpuProbe",gpuProbe);
                 printAgePercentiles("captureToPresentReturn", captureAgeMs);
                 printAgePercentiles("latestInputToPresentReturn", inputAgeMs);
                 printAgePercentiles("captureToDxgiDisplay", captureDisplayAgeMs);
@@ -1053,18 +2291,17 @@ int main(int argc, char** argv)
             break;
         }
 
+        // Phase-preserving high-res pacing with instant WM_INPUT auto-reset wakeup across all paced modes.
         if (pacer.periodNs() && !waitedOnInput) {
             const uint64_t nowTick = nowNs();
             const uint64_t deadline = pacer.nextDeadlineNs();
             if (deadline > nowTick) {
-                // In active warp mode, allow a fresh WM_INPUT event to wake and re-warp immediately.
+                const uint64_t waitNs = deadline - nowTick;
                 HANDLE ev = (!passthrough) ? static_cast<HANDLE>(mouse.inputEvent()) : nullptr;
+                // Coarse idle WaitForSingleObject keeps DWM's flip queue empty while WM_INPUT wakes in <50 us.
                 if (ev) {
-                    const uint64_t waitNs = deadline - nowTick;
                     const DWORD waitMs = static_cast<DWORD>(std::min<uint64_t>(100ull, (waitNs + 999999ull) / 1000000ull));
-                    if (waitMs > 0) {
-                        WaitForSingleObject(ev, waitMs);
-                    }
+                    if (waitMs > 0) WaitForSingleObject(ev, waitMs);
                 } else {
                     timer.waitUntil(deadline, nowNs, precisePacing ? 500000 : 0);
                 }
@@ -1073,7 +2310,7 @@ int main(int argc, char** argv)
     }
 
     mouse.stop();
-    dx.waitGpu();
+    dx.waitGpu(2000);
     capture.stop();
     dx.shutdown();
     DestroyWindow(overlayHwnd);

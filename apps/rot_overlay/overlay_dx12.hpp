@@ -11,7 +11,20 @@
 
 namespace rot_overlay {
 
+enum class OverlayPreset { Performance, Balanced, Quality };
+enum class DebugView { Normal, Split, Hud, Edges, Fill };
+
 struct OverlaySettings {
+    OverlayPreset preset = OverlayPreset::Performance;
+    DebugView view = DebugView::Normal;
+    bool cubic = false;
+    bool profileGpu = false;
+    double edgeBudget = 0;
+    AngleDelta frameMotion{};
+    bool temporal() const {
+        return preset != OverlayPreset::Performance || view == DebugView::Hud || fill();
+    }
+    bool fill() const { return preset == OverlayPreset::Quality || view == DebugView::Fill; }
     double fovYDeg = 70.0;
     double overscan = 1.02;         // 1.00 = off, 1.02 = 2% zoom overscan to hide border strips
     double crosshairRadiusPx = 12.0;// 0 = off; keeps center crosshair locked during fast flicks
@@ -33,6 +46,8 @@ struct RotWarpConstants {
     uint32_t flags;
     uint32_t hudBottomPx;
     float pad[2];
+    float previous[3][4];
+
 };
 
 // Lightweight DirectX 12 pure-rotation compute pipeline + optional borderless topmost overlay.
@@ -52,6 +67,10 @@ public:
     bool resizeSwapchain(uint32_t width, uint32_t height);
     bool waitGpu(DWORD timeoutMs = INFINITE);
     bool waitForFrame();
+    // Pre-warms PSOs, descriptors, work/history resources, and luma probe before paced live loop.
+    bool warmup(bool staticHud, uint32_t width, uint32_t height);
+    // Marks any in-flight async luma probes as stale so pause/menu/resize frames cannot poison DelayEstimator.
+    void discardPendingProbes();
 
     // Renders one pure-rotation warp pass from `src` (in `srcState`) into the swapchain backbuffer
     // and presents immediately (tearing-allowed when supported). Call waitForFrame first.
@@ -70,6 +89,10 @@ public:
 
     // Non-blocking poll for a completed 64x36 luma probe buffer (2,304 floats).
     bool pollLumaProbe(float outLuma[64 * 36], double& outCaptureTimeSec);
+    uint64_t droppedProbes() const { return droppedProbes_; }
+    static unsigned oldestProbe(const uint64_t* fences, const bool* pending) {
+        return pending[1] && (!pending[0] || fences[1] < fences[0]) ? 1u : 0u;
+    }
     bool latestPresentId(uint32_t& id) const;
     bool readDisplayTiming(uint32_t& id, double& timeSec) const;
 
@@ -87,6 +110,10 @@ public:
     ID3D12CommandQueue* queue() const { return queue_.Get(); }
     LUID adapterLuid() const { return adapterLuid_; }
     const std::wstring& adapterName() const { return adapterName_; }
+    double historyTime() const { return historyCount_ ? historyTime_ : 0; }
+    void invalidateHistory() { historyCount_ = 0; auxValid_ = false; }
+    struct GpuTimes { double mask, fill, warp, probe; };
+    bool pollGpuTimes(GpuTimes& times);
     bool directRtv() const { return directRtv_; }
     bool submissionFailed() const { return submissionFailed_; }
     const std::string& lastError() const { return lastError_; }
@@ -105,6 +132,22 @@ private:
                                     const OverlaySettings& cfg, bool passthrough) const;
 
     static constexpr uint32_t kFrames = 2;
+    static constexpr unsigned levels = 13;
+    // Per swapchain slot: five SRVs + warp/probe UAVs, then six descriptors per dispatch.
+    static constexpr unsigned page = 7 + 6 * (2 + levels * 2);
+    using Texture = Microsoft::WRL::ComPtr<ID3D12Resource>;
+    Texture masks_[2], continuity_, pull_[levels], push_[levels];
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> auxPso_[5];
+    unsigned depth_ = 0, maskIndex_ = 0;
+    bool auxValid_ = false;
+    bool prepareAux(const OverlaySettings&, RotWarpConstants&, bool update);
+    void recordAux(unsigned frame, ID3D12Resource* src, const RotWarpConstants&, bool update,
+                   ID3D12PipelineState* restore, bool profile);
+    Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries_;
+    Texture timestamps_;
+    uint64_t timerFence_[kFrames]{}, frequency_ = 0;
+    void stamp(unsigned frame, unsigned index);
+
 
     Microsoft::WRL::ComPtr<IDXGIFactory6> factory_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -146,6 +189,8 @@ private:
     uint64_t probeFence_[kFrames] = {};
     double probeTime_[kFrames] = {};
     bool probePending_[kFrames] = {};
+    bool probeDiscarded_[kFrames] = {};
+    uint64_t droppedProbes_ = 0;
     uint32_t probeSlot_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> workOut_;
     uint32_t workW_ = 0;

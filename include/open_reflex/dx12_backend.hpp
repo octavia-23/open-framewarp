@@ -40,6 +40,10 @@ struct Dx12WarpCreateInfo {
     bool forceScatter32 = false;
 };
 
+struct Dx12Rect {
+    uint32_t x{}, y{}, width{}, height{};
+};
+
 struct Dx12WarpResources {
     // Required resources (inputs in NON_PIXEL_SHADER_RESOURCE, output in UNORDERED_ACCESS):
     ID3D12Resource* hudless = nullptr;
@@ -62,6 +66,12 @@ struct Dx12WarpResources {
     // A missing texture disables temporal hole fill for this recording.
     ID3D12Resource* historyHudless = nullptr;
     ID3D12Resource* historyDepth = nullptr;
+    // For a GPU matrix pair computed from jittered projections only. Color and
+    // depth are on the stable grid. Both offsets are in signed NDC coordinates.
+    ProjectionJitterNdc matrixRenderedJitter{};
+    ProjectionJitterNdc matrixTargetJitter{};
+    // Optional atlas regions. Plan dimensions match the active output/depth.
+    Dx12Rect hudlessRect{}, depthRect{}, outputRect{}, backbufferRect{}, uiRect{}, maskRect{};
 };
 
 // Self-contained DirectX 12 compute backend for Open Reflex Frame Warp.
@@ -141,7 +151,7 @@ private:
     // 256-byte aligned CBV upload ring holding WarpConstants.
     Microsoft::WRL::ComPtr<ID3D12Resource> cbUpload_;
     uint8_t* cbMapped_ = nullptr;
-    // 256-byte default-heap CBV ring used when caller supplies an external GPU matrixBuffer (late-latch).
+    // Default-heap CBV ring used when caller supplies an external GPU matrixBuffer (late-latch).
     Microsoft::WRL::ComPtr<ID3D12Resource> cbGpu_;
     uint32_t ringSlot_ = 0;
     bool slotInUse_[kFrameRingSize] = {};

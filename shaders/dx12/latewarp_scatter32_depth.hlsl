@@ -25,7 +25,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     float2 invDepthSize = 1.0 / float2(depthSize);
     float2 srcUv = (float2(depthPx) + 0.5) * invDepthSize;
     uint2 srcOutPx = uint2(clamp(srcUv * float2(outputSize), float2(0.0, 0.0), float2(outputSize) - 1.0));
-    float rawDepth = t_Depth.Load(int3(depthPx, 0));
+    float rawDepth = t_Depth.Load(int3(int2(depthRect.xy) + depthPx, 0));
 
     if (isNoWarp(int2(srcOutPx))) {
         writeDepth(int2(srcOutPx), packDepthKey(rawDepth, true));
@@ -33,7 +33,7 @@ void main(uint3 tid : SV_DispatchThreadID)
     }
 
     float4 renderedClip = float4(uvToNdc(srcUv), rawDepth, 1.0);
-    float4 targetClip = mulRowVec(renderedClip, renderedToTargetRow);
+    float4 targetClip = projectRendered(renderedClip);
     if (!clipInViewVolume(targetClip)) {
         return;
     }
@@ -51,11 +51,11 @@ void main(uint3 tid : SV_DispatchThreadID)
     int sx = 0;
     int sy = 0;
     if (depthPx.x + 1 < int(depthSize.x)) {
-        float dR = t_Depth.Load(int3(depthPx + int2(1, 0), 0));
+        float dR = t_Depth.Load(int3(int2(depthRect.xy) + depthPx + int2(1, 0), 0));
         uint rD = (packDepthKey(dR, false) >> 1u) & 0x1FFFFFFu;
         if (abs(int(rD) - int(curD)) <= 0x6000) {
             float2 uvR = (float2(depthPx + int2(1, 0)) + 0.5) * invDepthSize;
-            float4 clipR = mulRowVec(float4(uvToNdc(uvR), dR, 1.0), renderedToTargetRow);
+            float4 clipR = projectRendered(float4(uvToNdc(uvR), dR, 1.0));
             if (clipInViewVolume(clipR)) {
                 float dx = ndcToUv(clipR.xy / clipR.w).x * float(outputSize.x) - dstF.x;
                 if (abs(dx) > 1.05) {
@@ -66,11 +66,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         }
     }
     if (depthPx.y + 1 < int(depthSize.y)) {
-        float dD = t_Depth.Load(int3(depthPx + int2(0, 1), 0));
+        float dD = t_Depth.Load(int3(int2(depthRect.xy) + depthPx + int2(0, 1), 0));
         uint dD25 = (packDepthKey(dD, false) >> 1u) & 0x1FFFFFFu;
         if (abs(int(dD25) - int(curD)) <= 0x6000) {
             float2 uvD = (float2(depthPx + int2(0, 1)) + 0.5) * invDepthSize;
-            float4 clipD = mulRowVec(float4(uvToNdc(uvD), dD, 1.0), renderedToTargetRow);
+            float4 clipD = projectRendered(float4(uvToNdc(uvD), dD, 1.0));
             if (clipInViewVolume(clipD)) {
                 float dy = ndcToUv(clipD.xy / clipD.w).y * float(outputSize.y) - dstF.y;
                 if (abs(dy) > 1.05) {

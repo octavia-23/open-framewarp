@@ -44,6 +44,7 @@ public:
     uint32_t width() const;
     uint32_t height() const;
     uint64_t capturedFrames() const;
+    uint64_t supersededFrames() const;
     uint64_t staticFrames() const;
     bool zeroInterval() const;
     double lastFrameTimeSec() const;

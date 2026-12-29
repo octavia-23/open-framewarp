@@ -76,5 +76,5 @@ void main(uint3 tid : SV_DispatchThreadID)
         return;
     }
 
-    rw_Out[px] = sampleWarped(saturate(srcUv), px);
+    rw_Out[px] = sampleWarped(srcUv, px);
 }

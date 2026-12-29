@@ -33,13 +33,61 @@ bool stableHud(int2 p)
     return false;
 }
 
+#ifndef RESHADE_ROTATION
+Texture2D<float4> confidenceMask : register(t3);
+Texture2D<float4> reconstructed : register(t4);
+
+// Collapse the middle cubic weights into one bilinear fetch in each
+// direction. Omit the four small corner lobes and renormalize.
+float4 cubic5(float2 uv)
+{
+    float2 base = floor(uv*size-0.5)+0.5;
+    float2 t = uv*size-base;
+    float2 a = -0.5*t*(1-t)*(1-t);
+    float2 d = -0.5*t*t*(1-t);
+    float2 bc = 1-a-d;
+    float2 c = t*(0.5+t*(2-1.5*t));
+    float2 m = (base+c/bc)*invSize;
+    float4 value = t_Frame.SampleLevel(s_Linear,m,0)*bc.x*bc.y;
+    value += t_Frame.SampleLevel(s_Linear,float2((base.x-1)*invSize.x,m.y),0)*a.x*bc.y;
+    value += t_Frame.SampleLevel(s_Linear,float2((base.x+2)*invSize.x,m.y),0)*d.x*bc.y;
+    value += t_Frame.SampleLevel(s_Linear,float2(m.x,(base.y-1)*invSize.y),0)*a.y*bc.x;
+    value += t_Frame.SampleLevel(s_Linear,float2(m.x,(base.y+2)*invSize.y),0)*d.y*bc.x;
+    return value / (bc.x+bc.y-bc.x*bc.y);
+}
+
+#endif
 float4 sampleWarped(float2 uv, int2 px)
 {
+#ifndef RESHADE_ROTATION
+    bool outside = any(uv < 0) || any(uv > 1);
+    if ((flags & 128u) && px.x < int(size.x/2)) return t_Frame.Load(int3(px,0));
+    if (flags & 256u) {
+        float h = confidenceMask[px].r;
+        return float4(h, h*h, 0, 1);
+    }
+    if ((flags & 512u) && outside) return float4(1,0.1,0,1);
+    if (flags & 1024u) return float4(reconstructed.SampleLevel(s_Linear,(px+0.5)*invSize,0).rgb,1);
+    bool displaced = false;
+    if (flags & 16u) {
+        if (confidenceMask[px].r >= 0.65) return t_Frame[px];
+        displaced = confidenceMask.SampleLevel(s_Linear,uv,0).r > 0.45;
+    }
+    if ((flags & 32u) && (outside || displaced)) {
+        float4 fill = reconstructed.SampleLevel(s_Linear,(uv-0.5)/1.25+0.5,0);
+        if (fill.a > 0.01) return float4(fill.rgb,1);
+    }
+    if (displaced) return t_Frame[px];
+#endif
+    uv = saturate(uv);
     if ((flags & 4u) != 0u) {
         const int2 maxPx = max(int2(size) - 1, int2(0, 0));
         const int2 source = clamp(int2(uv * float2(size)), int2(0, 0), maxPx);
         // Test both ends to avoid drawing a second displaced copy.
         if (stableHud(px) || stableHud(source)) return t_Frame.Load(int3(clamp(px, int2(0, 0), maxPx), 0));
     }
+#ifndef RESHADE_ROTATION
+    if (flags & 8u) return cubic5(uv);
+#endif
     return t_Frame.SampleLevel(s_Linear, uv, 0.0);
 }

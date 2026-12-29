@@ -4,7 +4,7 @@ Owner = FREE
 Token = -
 SinceUTC = -
 Task = -
-Last release = Antigravity at 2026-12-26T16:30:21Z
+Last release = Antigravity at 2026-12-27T11:45:20Z
 
 Both agents use the **same local checkout**. This file controls who may write.
 Only `agent-turn.ps1` should change the fields above. A free turn goes to the

@@ -1,0 +1,58 @@
+; OptiScaler + Open Reflex Reprojection example configuration
+; Copy relevant settings into your game's OptiScaler.ini (do not overwrite
+; game-specific upscaler/menu settings you already tuned).
+;
+; Drop-in layout (zero environment variables required):
+;   <game>\dxgi.dll                      (OptiScaler.dll renamed, or winmm.dll / version.dll per OptiScaler docs)
+;   <game>\open_latewarp_provider.dll    (DX12 provider)
+;   <game>\open_latewarp_provider_vk.dll (Vulkan provider)
+;   <game>\shaders\latewarp_*.spv        (Vulkan SPIR-V shaders)
+; Or place the Open Reflex files inside <game>\open_reflex\ (also auto-discovered).
+
+[FrameGen]
+; Enable OptiScaler's native standalone Reprojection output.
+Enabled=true
+FGOutput=Reprojection
+
+; Input source providing HUD-less color, depth, and camera data:
+;   dlssg    - games with native Streamline/DLSS Frame Generation
+;   fsrfg    - games with native FSR 3.1+ Frame Generation
+;   fsrfg30  - games with FSR 3.0 Frame Generation
+;   xefg     - games with XeSS Frame Generation
+;   upscaler - upscaler-only games (enable Hudfix for clean UI separation)
+FGInput=auto
+
+; Keep separate UI overlay intact when the game provides a UI texture.
+; Open Reflex handles straight or premultiplied UI directly without double-compositing.
+DrawUIOverFG=true
+; Set to true for premultiplied alpha UI, false for straight alpha UI.
+UIPremultipliedAlpha=auto
+
+[Reprojection]
+; auto   - follows mouse in 1st person, switches to game camera in 3rd person
+; camera - always follow the newest game camera (required for Open Reflex depth+parallax warp)
+; mouse  - rotation only from raw mouse input (handled by native OptiScaler Reprojection)
+Source=camera
+
+; full  - rotation + translation depth warp (supported by Open Reflex)
+; orbit - 3rd-person orbit rotation (handled by native OptiScaler Reprojection)
+; none  - rotation only (handled by native OptiScaler Reprojection)
+CameraTranslation=full
+
+; Longest GPU/CPU wait (ms) for a newer camera before presenting.
+; 0 avoids stalling the queue (recommended for Open Reflex CPU-snapshot bridge).
+; Set to auto only if you want OptiScaler's native GPU camera gate wait.
+CameraWaitMs=0
+
+; Let OptiScaler auto-estimate parallax scale from motion vectors.
+ParallaxAuto=true
+
+; Use game-thread camera on Unreal Engine games when available.
+UeGameThreadCamera=auto
+
+; Leave camera memory scan on auto unless your game's camera only arrives too late.
+CameraScan=auto
+
+[Log]
+; Set LogLevel=2 (Info) to see the one-line OpenReflex load and status lines every ~300 frames.
+LogLevel=2

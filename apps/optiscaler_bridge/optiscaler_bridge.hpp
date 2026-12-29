@@ -10,9 +10,89 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace open_reflex::optiscaler {
+
+inline std::wstring toAbsolutePath(const wchar_t* path)
+{
+    if (!path || !path[0]) return {};
+    const DWORD needed = GetFullPathNameW(path, 0, nullptr, nullptr);
+    if (needed == 0) return path;
+    std::wstring out(needed, L'\0');
+    const DWORD written = GetFullPathNameW(path, needed, out.data(), nullptr);
+    if (written == 0 || written >= needed) return path;
+    out.resize(written);
+    return out;
+}
+
+inline std::wstring currentModuleDirectory(const void* addressInModule)
+{
+    HMODULE mod = nullptr;
+    if (!addressInModule ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(addressInModule), &mod) ||
+        !mod) {
+        return {};
+    }
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            break;
+        }
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
+    const size_t sep = buf.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? L"." : buf.substr(0, sep);
+}
+
+inline bool fileExists(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+// Checks explicit env var first, then <moduleDir>\<dllFileName>, then <moduleDir>\open_reflex\<dllFileName>.
+// Returns empty string when no candidate exists; `fromEnv` reports whether an env override was present.
+inline std::wstring resolveProviderDllPath(const wchar_t* envVarName, const wchar_t* dllFileName,
+                                           const void* callerAddress, std::vector<std::wstring>& searchedPaths,
+                                           bool* fromEnv = nullptr)
+{
+    searchedPaths.clear();
+    if (fromEnv) *fromEnv = false;
+
+    if (envVarName && envVarName[0]) {
+        wchar_t envBuf[32768]{};
+        const DWORD envLen = GetEnvironmentVariableW(envVarName, envBuf, ARRAYSIZE(envBuf));
+        if (envLen > 0 && envLen < ARRAYSIZE(envBuf)) {
+            if (fromEnv) *fromEnv = true;
+            const std::wstring absEnv = toAbsolutePath(envBuf);
+            searchedPaths.push_back(absEnv);
+            return absEnv;
+        }
+    }
+
+    const std::wstring modDir = currentModuleDirectory(callerAddress);
+    if (!modDir.empty() && dllFileName && dllFileName[0]) {
+        std::wstring candidates[2] = {
+            modDir + L"\\" + dllFileName,
+            modDir + L"\\open_reflex\\" + dllFileName,
+        };
+        for (const auto& candidate : candidates) {
+            searchedPaths.push_back(candidate);
+            if (fileExists(candidate)) return candidate;
+        }
+    }
+    return {};
+}
 
 struct PresentTexture {
     ID3D12Resource* resource = nullptr;
@@ -111,13 +191,16 @@ public:
         if (state_ && !state_->drain()) (void)state_.release();
     }
 
-    bool load(const wchar_t* absoluteProviderPath, ID3D12CommandQueue* queue)
+    bool load(const wchar_t* providerPath, ID3D12CommandQueue* queue)
     {
-        if (state_ || !absoluteProviderPath || !queue ||
+        if (state_ || !providerPath || !providerPath[0] || !queue ||
             queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+        const std::wstring absoluteProviderPath = toAbsolutePath(providerPath);
+        if (absoluteProviderPath.empty()) return false;
         auto state = std::make_unique<State>();
-        state->module = LoadLibraryExW(absoluteProviderPath, nullptr,
-                                      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        state->loadedPath = absoluteProviderPath;
+        state->module = LoadLibraryExW(absoluteProviderPath.c_str(), nullptr,
+                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!state->module) return false;
         const auto version = state->get<decltype(&OpenReflex_Latewarp_GetVersion)>("OpenReflex_Latewarp_GetVersion");
         state->create = state->get<decltype(state->create)>("OpenReflex_Latewarp_Create");
@@ -143,21 +226,48 @@ public:
         return true;
     }
 
+    const std::wstring& loadedPath() const
+    {
+        static const std::wstring empty;
+        return state_ ? state_->loadedPath : empty;
+    }
+
+    const char* lastFormatLabel() const
+    {
+        return state_ ? state_->formatLabel : "unknown";
+    }
+
+    const char* lastFailReason() const
+    {
+        return state_ ? state_->lastFailReason : "notLoaded";
+    }
+
     bool apply(ID3D12CommandQueue* queue, const PresentFrame& frame)
     {
-        if (!state_ || state_->queue.Get() != queue || state_->failed || !frame.backbuffer ||
+        if (!state_) return false;
+        State& state = *state_;
+        if (state.queue.Get() != queue || state.failed || !frame.backbuffer ||
             !frame.hudless.resource || !frame.depth.resource ||
-            frame.hudless.resource == frame.backbuffer ||
+            !frame.renderedWorldToView || !frame.targetWorldToView || !frame.viewToClip) {
+            state.lastFailReason = state.failed ? "deviceFailed" : "invalidArgs";
+            return false;
+        }
+        if (frame.hudless.resource == frame.backbuffer ||
             frame.depth.resource == frame.backbuffer ||
-            frame.hudless.resource == frame.depth.resource ||
-            !frame.renderedWorldToView || !frame.targetWorldToView || !frame.viewToClip) return false;
+            frame.hudless.resource == frame.depth.resource) {
+            state.lastFailReason = "aliasing";
+            return false;
+        }
         if (frame.ui.resource && (frame.ui.resource == frame.backbuffer ||
                                   frame.ui.resource == frame.hudless.resource ||
-                                  frame.ui.resource == frame.depth.resource)) return false;
+                                  frame.ui.resource == frame.depth.resource)) {
+            state.lastFailReason = "aliasing";
+            return false;
+        }
 
-        State& state = *state_;
         if (!state.retireCompleted()) {
             state.failed = true;
+            state.lastFailReason = "deviceFailed";
             return false;
         }
 
@@ -165,19 +275,31 @@ public:
         const bool sdr = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                          desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
         const bool hdr = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        if ((!sdr && !hdr) || !matches2D(desc, desc.Width, desc.Height)) return false;
+        if ((!sdr && !hdr) || !matches2D(desc, desc.Width, desc.Height)) {
+            state.lastFailReason = "formatUnsupported";
+            return false;
+        }
 
         const auto hudlessDesc = frame.hudless.resource->GetDesc();
         const auto depthDesc = frame.depth.resource->GetDesc();
         if (!matches2D(hudlessDesc, desc.Width, desc.Height) ||
             !matches2D(depthDesc, depthDesc.Width, depthDesc.Height) ||
-            !isSupportedDepthFormat(depthDesc.Format)) return false;
+            !isSupportedDepthFormat(depthDesc.Format)) {
+            state.lastFailReason = "formatUnsupported";
+            return false;
+        }
 
         const auto sceneFormat = hudlessDesc.Format;
         const bool sceneTypeless = isTypelessColorFormat(sceneFormat);
         const bool sceneSrgb = isSrgbColorFormat(sceneFormat);
-        if (!sceneTypeless && !sceneSrgb && sceneFormat != DXGI_FORMAT_R16G16B16A16_FLOAT) return false;
-        if (hdr && sceneTypeless) return false; // ambiguous encoding on linear HDR backbuffer
+        if (!sceneTypeless && !sceneSrgb && sceneFormat != DXGI_FORMAT_R16G16B16A16_FLOAT) {
+            state.lastFailReason = "formatUnsupported";
+            return false;
+        }
+        if (hdr && sceneTypeless) {
+            state.lastFailReason = "formatUnsupported";
+            return false; // ambiguous encoding on linear HDR backbuffer
+        }
 
         uint32_t colorFlags = 0;
         if (sdr) {
@@ -189,25 +311,41 @@ public:
 
         if (frame.ui.resource) {
             const auto uiDesc = frame.ui.resource->GetDesc();
-            if (!matches2D(uiDesc, desc.Width, desc.Height)) return false;
+            if (!matches2D(uiDesc, desc.Width, desc.Height)) {
+                state.lastFailReason = "formatUnsupported";
+                return false;
+            }
             const auto uiFormat = uiDesc.Format;
             const bool uiTypeless = isTypelessColorFormat(uiFormat);
             const bool uiSrgb = isSrgbColorFormat(uiFormat);
             const bool uiLinear = uiFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
                                   uiFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
                                   uiFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
-            if (!uiTypeless && !uiSrgb && !uiLinear) return false;
-            if (hdr && uiTypeless) return false;
+            if (!uiTypeless && !uiSrgb && !uiLinear) {
+                state.lastFailReason = "formatUnsupported";
+                return false;
+            }
+            if (hdr && uiTypeless) {
+                state.lastFailReason = "formatUnsupported";
+                return false;
+            }
             if (uiSrgb || (sdr && uiTypeless)) colorFlags |= OPEN_REFLEX_COLOR_UI_SRGB;
         }
 
-        if (!state.ensureBuffers(desc)) return false;
+        if (!state.ensureBuffers(desc)) {
+            state.lastFailReason = "drainOrResize";
+            return false;
+        }
 
         const size_t slotIdx = state.acquireSlot();
-        if (slotIdx == kFrameSlots) return false; // all ring slots still executing on GPU
+        if (slotIdx == kFrameSlots) {
+            state.lastFailReason = "ringFull";
+            return false; // all ring slots still executing on GPU
+        }
         FrameSlot& slot = state.slots[slotIdx];
 
         if (FAILED(slot.allocator->Reset()) || FAILED(slot.commands->Reset(slot.allocator.Get(), nullptr))) {
+            state.lastFailReason = "cmdResetFailed";
             return false;
         }
 
@@ -258,6 +396,7 @@ public:
         if (state.evaluate(state.provider, cmd, &eval, &slot.token) != 0) {
             if (slot.token.valid) state.discard(state.provider, &slot.token);
             slot.token = {};
+            state.lastFailReason = "providerError";
             (void)cmd->Close();
             return false;
         }
@@ -287,6 +426,7 @@ public:
         if (FAILED(cmd->Close())) {
             if (slot.token.valid) state.discard(state.provider, &slot.token);
             slot.token = {};
+            state.lastFailReason = "cmdCloseFailed";
             return false;
         }
 
@@ -299,12 +439,18 @@ public:
         const uint64_t fenceVal = state.nextFence++;
         slot.fenceValue = fenceVal;
         state.nextSlot = (slotIdx + 1u) % kFrameSlots;
+        state.formatLabel = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? "HDR-FP16"
+                          : desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM     ? "SDR-BGRA8"
+                                                                          : "SDR-RGBA8";
         if (FAILED(queue->Signal(state.fence.Get(), fenceVal))) {
             // The warp command list is already executing on the queue and mutating backbuffer,
             // so return true to prevent OptiScaler's fallback from double-warping this frame,
             // and halt future submissions until drain()/destruction.
             state.unsignaledFence = fenceVal;
             state.failed = true;
+            state.lastFailReason = "signalFailed";
+        } else {
+            state.lastFailReason = "ok";
         }
         return true;
     }
@@ -393,6 +539,9 @@ private:
 
     struct State {
         HMODULE module = nullptr;
+        std::wstring loadedPath;
+        const char* formatLabel = "unknown";
+        const char* lastFailReason = "none";
         decltype(&OpenReflex_Latewarp_Create) create = nullptr;
         decltype(&OpenReflex_Latewarp_EvaluateFenced) evaluate = nullptr;
         decltype(&OpenReflex_Latewarp_Retire) retire = nullptr;

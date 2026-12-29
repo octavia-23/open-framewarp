@@ -2,8 +2,14 @@
 
 #include "rot_warp_dxil.h"
 #include "rot_warp_vs_dxil.h"
-#include "rot_warp_ps_dxil.h"
+#include "overlay_ps_dxil.h"
 #include "luma_probe_dxil.h"
+#include "rotation_guard.hpp"
+#include "continuity_dxil.h"
+#include "mask_dxil.h"
+#include "seed_dxil.h"
+#include "pull_dxil.h"
+#include "push_dxil.h"
 
 #include <algorithm>
 #include <cmath>
@@ -164,7 +170,7 @@ bool RotOverlayDx12::createPipeline()
 {
     D3D12_DESCRIPTOR_RANGE srvRange{};
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = 3;
+    srvRange.NumDescriptors = 5;
     srvRange.BaseShaderRegister = 0;
 
     D3D12_DESCRIPTOR_RANGE uavRange{};
@@ -212,6 +218,17 @@ bool RotOverlayDx12::createPipeline()
         return false;
     }
 
+    const D3D12_SHADER_BYTECODE passes[] = {
+        {g_continuity_dxil,sizeof(g_continuity_dxil)}, {g_mask_dxil,sizeof(g_mask_dxil)},
+        {g_seed_dxil,sizeof(g_seed_dxil)}, {g_pull_dxil,sizeof(g_pull_dxil)}, {g_push_dxil,sizeof(g_push_dxil)}
+    };
+    for (unsigned i=0; i<5; ++i) {
+        psoDesc.CS = passes[i];
+        if (FAILED(device_->CreateComputePipelineState(&psoDesc,IID_PPV_ARGS(&auxPso_[i])))) {
+            lastError_ = "Reconstruction pipeline creation failed";
+            return false;
+        }
+    }
     D3D12_COMPUTE_PIPELINE_STATE_DESC probeDesc{};
     probeDesc.pRootSignature = rootSig_.Get();
     probeDesc.CS = {g_luma_probe_dxil, sizeof(g_luma_probe_dxil)};
@@ -232,7 +249,7 @@ bool RotOverlayDx12::createPipeline()
         D3D12_GRAPHICS_PIPELINE_STATE_DESC gpso{};
         gpso.pRootSignature = gfxRootSig_.Get();
         gpso.VS = {g_rot_warp_vs_dxil, sizeof(g_rot_warp_vs_dxil)};
-        gpso.PS = {g_rot_warp_ps_dxil, sizeof(g_rot_warp_ps_dxil)};
+        gpso.PS = {g_overlay_ps_dxil, sizeof(g_overlay_ps_dxil)};
         gpso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
         gpso.SampleMask = UINT_MAX;
         gpso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -255,7 +272,7 @@ bool RotOverlayDx12::createPipeline()
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kFrames * 5; // frame and two history SRVs, warp UAV, probe UAV
+    hd.NumDescriptors = kFrames * page;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap_)))) {
         lastError_ = "CreateDescriptorHeap failed";
@@ -298,6 +315,13 @@ bool RotOverlayDx12::createPipeline()
         return false;
     }
     pbd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    D3D12_QUERY_HEAP_DESC qhd{D3D12_QUERY_HEAP_TYPE_TIMESTAMP,5*kFrames,0};
+    auto qbd = pbd;
+    qbd.Width = 40*kFrames;
+    if (SUCCEEDED(device_->CreateQueryHeap(&qhd,IID_PPV_ARGS(&queries_))) &&
+        SUCCEEDED(device_->CreateCommittedResource(&rh,D3D12_HEAP_FLAG_NONE,&qbd,
+            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&timestamps_))))
+        queue_->GetTimestampFrequency(&frequency_);
     for (uint32_t i = 0; i < kFrames; ++i) {
         if (FAILED(device_->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &pbd,
                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&probeReadback_[i])))) {
@@ -388,13 +412,19 @@ bool RotOverlayDx12::ensureWorkTexture(uint32_t w, uint32_t h)
 RotWarpConstants RotOverlayDx12::buildConstants(uint32_t w, uint32_t h, const AngleDelta& delta,
                                                 const OverlaySettings& cfg, bool passthrough) const
 {
-    const RotMatrix3x3 m = buildRotationMatrix(delta.yawRad, delta.pitchRad);
+
     const double vfovRad = std::clamp(cfg.fovYDeg, 20.0, 140.0) * (kPi / 180.0);
     const double tanY = std::tan(vfovRad * 0.5);
     const double aspect = (h > 0) ? (static_cast<double>(w) / static_cast<double>(h)) : (16.0 / 9.0);
     const double tanX = tanY * aspect;
 
+    const auto limited = limitExposure(delta,tanX,tanY,cfg.overscan,cfg.edgeBudget);
+    const auto m = buildRotationMatrix(limited.yawRad,limited.pitchRad);
+    const auto old = buildRotationMatrix(cfg.frameMotion.yawRad,cfg.frameMotion.pitchRad);
     RotWarpConstants c{};
+    std::memcpy(c.previous[0],old.row0.data(),16);
+    std::memcpy(c.previous[1],old.row1.data(),16);
+    std::memcpy(c.previous[2],old.row2.data(),16);
     std::memcpy(c.rotRow0, m.row0.data(), sizeof(c.rotRow0));
     std::memcpy(c.rotRow1, m.row1.data(), sizeof(c.rotRow1));
     std::memcpy(c.rotRow2, m.row2.data(), sizeof(c.rotRow2));
@@ -522,9 +552,9 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     const DXGI_FORMAT srcFmt = src->GetDesc().Format;
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = heap_->GetCPUDescriptorHandleForHeapStart();
-    srvCpu.ptr += static_cast<SIZE_T>(fi * 5u) * descStride_;
+    srvCpu.ptr += static_cast<SIZE_T>(fi * page) * descStride_;
     D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpu;
-    uavCpu.ptr += 3u * descStride_;
+    uavCpu.ptr += 5u * descStride_;
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
     srvd.Format = srcFmt;
@@ -537,7 +567,17 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
         cachedSrcFmt_[fi] = srcFmt;
     }
 
-    const bool updateHistory = prepareHistory(src, srvCpu, srvd, c, cfg.staticHud, captureTimeSec);
+    const bool updateHistory = prepareHistory(src, srvCpu, srvd, c, (cfg.staticHud || cfg.temporal()) && !passthrough, captureTimeSec);
+    // During a resize WGC and DXGI can briefly disagree. Avoid sampling
+    // mismatched history until the first corresponding capture arrives.
+    if (srcW != scW_ || srcH != scH_) {
+        invalidateHistory();
+        if (cfg.cubic) c.flags |= 8;
+    } else if (!prepareAux(cfg,c,updateHistory)) {
+        lastError_ = "Cannot allocate matching reconstruction textures";
+        submissionFailed_ = true;
+        return false;
+    }
     std::memcpy(cbMapped_ + static_cast<size_t>(fi) * kCbStride, &c, sizeof(c));
     if (!directRtv_ && cachedOut_[fi] != workOut_.Get()) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
@@ -551,7 +591,7 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     const bool doProbe = runLumaProbe && probePso_ && probeBuf_;
     if (doProbe) {
         ps = probeSlot_;
-        if (!probePending_[ps] || fence_->GetCompletedValue() >= probeFence_[ps]) {
+        if (!probePending_[ps]) {
             const uint32_t pConsts[4] = {srcW, srcH, 64u, 36u};
             std::memcpy(probeCbMapped_ + static_cast<size_t>(ps) * kCbStride, pConsts, sizeof(pConsts));
             D3D12_CPU_DESCRIPTOR_HANDLE pUavCpu = uavCpu;
@@ -584,9 +624,11 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     cmd_->SetDescriptorHeaps(1, heaps);
     D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = heap_->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<SIZE_T>(fi * 5u) * descStride_;
+    srvGpu.ptr += static_cast<SIZE_T>(fi * page) * descStride_;
     const D3D12_GPU_VIRTUAL_ADDRESS cbAddr = cb_->GetGPUVirtualAddress() + static_cast<size_t>(fi) * kCbStride;
 
+    const bool profile = cfg.profileGpu && frequency_ && !timerFence_[fi];
+    recordAux(fi,src,c,updateHistory,directRtv_ ? gfxPso_.Get() : pso_.Get(),profile);
     if (directRtv_) {
         auto toRt = transition(backbuffers_[fi].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
         cmd_->ResourceBarrier(1, &toRt);
@@ -606,17 +648,19 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
         cmd_->SetComputeRootSignature(rootSig_.Get());
         cmd_->SetComputeRootConstantBufferView(0, cbAddr);
         D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpu;
-        uavGpu.ptr += 3u * descStride_;
+        uavGpu.ptr += 5u * descStride_;
         cmd_->SetComputeRootDescriptorTable(1, srvGpu);
         cmd_->SetComputeRootDescriptorTable(2, uavGpu);
         cmd_->Dispatch((scW_ + 7u) / 8u, (scH_ + 7u) / 8u, 1);
     }
 
-    const bool submitProbe = doProbe && (!probePending_[ps] || fence_->GetCompletedValue() >= probeFence_[ps]);
+    if (profile) stamp(fi,3);
+    const bool submitProbe = doProbe && (!probePending_[ps]);
+    if (doProbe && !submitProbe) ++droppedProbes_;
     if (submitProbe) {
         D3D12_GPU_DESCRIPTOR_HANDLE pSrvGpu = srvGpu;
         D3D12_GPU_DESCRIPTOR_HANDLE pUavGpu = pSrvGpu;
-        pUavGpu.ptr += 4u * descStride_;
+        pUavGpu.ptr += 6u * descStride_;
         cmd_->SetComputeRootSignature(rootSig_.Get());
         cmd_->SetPipelineState(probePso_.Get());
         cmd_->SetComputeRootConstantBufferView(0, probeCb_->GetGPUVirtualAddress() + static_cast<size_t>(ps) * kCbStride);
@@ -631,6 +675,10 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
         cmd_->ResourceBarrier(1, &backUav);
     }
 
+    if (profile) {
+        stamp(fi,4);
+        cmd_->ResolveQueryData(queries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,fi*5,5,timestamps_.Get(),fi*40);
+    }
     if (directRtv_) {
         auto toPresent = transition(backbuffers_[fi].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         cmd_->ResourceBarrier(1, &toPresent);
@@ -676,10 +724,12 @@ bool RotOverlayDx12::renderAndPresent(ID3D12Resource* src,
         submissionFailed_ = true;
         return true; // Commands were submitted. The capture slot still needs a retirement fence.
     }
+    if (profile) timerFence_[fi] = frameFence_[fi];
     if (submitProbe) {
         probeFence_[ps] = frameFence_[fi];
         probeTime_[ps] = captureTimeSec;
         probePending_[ps] = true;
+        probeDiscarded_[ps] = false;
         probeSlot_ = (ps + 1u) % kFrames;
     }
     return true;
@@ -691,8 +741,14 @@ bool RotOverlayDx12::pollLumaProbe(float outLuma[64 * 36], double& outCaptureTim
         return false;
     }
     const uint64_t completed = fence_->GetCompletedValue();
-    for (uint32_t i = 0; i < kFrames; ++i) {
+    for (unsigned attempt = 0; attempt < kFrames; ++attempt) {
+        const unsigned i = oldestProbe(probeFence_, probePending_);
         if (probePending_[i] && completed >= probeFence_[i]) {
+            if (probeDiscarded_[i]) {
+                probePending_[i] = false;
+                probeDiscarded_[i] = false;
+                continue;
+            }
             void* p = nullptr;
             D3D12_RANGE rd{0, 64ull * 36ull * sizeof(float)};
             if (SUCCEEDED(probeReadback_[i]->Map(0, &rd, &p)) && p) {
@@ -707,6 +763,184 @@ bool RotOverlayDx12::pollLumaProbe(float outLuma[64 * 36], double& outCaptureTim
         }
     }
     return false;
+}
+
+void RotOverlayDx12::discardPendingProbes()
+{
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        if (probePending_[i]) {
+            probeDiscarded_[i] = true;
+        }
+    }
+}
+
+bool RotOverlayDx12::warmup(bool staticHud, uint32_t width, uint32_t height)
+{
+    if (!device_ || !queue_ || !cmd_ || !heap_ || !cbMapped_ || !probeCbMapped_) {
+        return false;
+    }
+    waitGpu(2000);
+
+    const uint32_t w = (width > 0) ? width : (scW_ > 0 ? scW_ : 64u);
+    const uint32_t h = (height > 0) ? height : (scH_ > 0 ? scH_ : 64u);
+    if (!directRtv_) {
+        ensureWorkTexture(w, h);
+    }
+
+    if (staticHud && (!history_[0] || !history_[1] || !history_[2])) {
+        D3D12_RESOURCE_DESC hd{};
+        hd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        hd.Width = w;
+        hd.Height = h;
+        hd.DepthOrArraySize = 1;
+        hd.MipLevels = 1;
+        hd.Format = outputFormat_;
+        hd.SampleDesc = {1, 0};
+        const D3D12_HEAP_PROPERTIES dh{D3D12_HEAP_TYPE_DEFAULT};
+        for (auto& img : history_) {
+            img.Reset();
+            device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &hd,
+                                             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                                             nullptr, IID_PPV_ARGS(&img));
+        }
+        historyCount_ = 0;
+        historySlot_ = 0;
+        historyTime_ = 0.0;
+    }
+
+    D3D12_HEAP_PROPERTIES dh{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = 64;
+    td.Height = 64;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = outputFormat_;
+    td.SampleDesc = {1, 0};
+    ComPtr<ID3D12Resource> dummySrc;
+    if (FAILED(device_->CreateCommittedResource(&dh, D3D12_HEAP_FLAG_NONE, &td,
+                                                D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                IID_PPV_ARGS(&dummySrc)))) {
+        return false;
+    }
+
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = heap_->GetCPUDescriptorHandleForHeapStart();
+    D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = outputFormat_;
+    srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srvd.Texture2D.MipLevels = 1;
+    for (uint32_t s = 0; s < 5; ++s) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dst = srvCpu;
+        dst.ptr += static_cast<SIZE_T>(s) * descStride_;
+        device_->CreateShaderResourceView(dummySrc.Get(), &srvd, dst);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpu;
+    uavCpu.ptr += 5u * descStride_;
+    if (workOut_) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
+        uavd.Format = outputFormat_;
+        uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(workOut_.Get(), nullptr, &uavd, uavCpu);
+    }
+    if (probeBuf_) {
+        D3D12_CPU_DESCRIPTOR_HANDLE pUavCpu = uavCpu;
+        pUavCpu.ptr += descStride_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC pUavd{};
+        pUavd.Format = DXGI_FORMAT_UNKNOWN;
+        pUavd.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        pUavd.Buffer.NumElements = 64u * 36u;
+        pUavd.Buffer.StructureByteStride = sizeof(float);
+        device_->CreateUnorderedAccessView(probeBuf_.Get(), nullptr, &pUavd, pUavCpu);
+    }
+
+    OverlaySettings warmCfg{};
+    warmCfg.staticHud = staticHud;
+    const auto c = buildConstants(w, h, AngleDelta{0.005, 0.005}, warmCfg, false);
+    std::memcpy(cbMapped_, &c, sizeof(c));
+    const uint32_t pConsts[4] = {64u, 64u, 64u, 36u};
+    std::memcpy(probeCbMapped_, pConsts, sizeof(pConsts));
+
+    if (FAILED(allocs_[0]->Reset()) ||
+        FAILED(cmd_->Reset(allocs_[0].Get(), directRtv_ ? gfxPso_.Get() : pso_.Get()))) {
+        return false;
+    }
+
+    const D3D12_RESOURCE_STATES srcSrvState = directRtv_
+        ? (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+        : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    auto toSrv = transition(dummySrc.Get(), D3D12_RESOURCE_STATE_COMMON, srcSrvState);
+    cmd_->ResourceBarrier(1, &toSrv);
+
+    ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
+    cmd_->SetDescriptorHeaps(1, heaps);
+    const D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = heap_->GetGPUDescriptorHandleForHeapStart();
+
+    if (directRtv_ && swapchain_ && rtvHeap_ && gfxPso_) {
+        const UINT fi = swapchain_->GetCurrentBackBufferIndex();
+        if (backbuffers_[fi]) {
+            auto toRt = transition(backbuffers_[fi].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            cmd_->ResourceBarrier(1, &toRt);
+            D3D12_CPU_DESCRIPTOR_HANDLE rtvCpu = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+            rtvCpu.ptr += static_cast<SIZE_T>(fi) * rtvStride_;
+            D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(scW_), static_cast<float>(scH_), 0.0f, 1.0f};
+            D3D12_RECT sc{0, 0, static_cast<LONG>(scW_), static_cast<LONG>(scH_)};
+            cmd_->RSSetViewports(1, &vp);
+            cmd_->RSSetScissorRects(1, &sc);
+            cmd_->OMSetRenderTargets(1, &rtvCpu, FALSE, nullptr);
+            cmd_->SetGraphicsRootSignature(gfxRootSig_.Get());
+            cmd_->SetGraphicsRootConstantBufferView(0, cb_->GetGPUVirtualAddress());
+            cmd_->SetGraphicsRootDescriptorTable(1, srvGpu);
+            cmd_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            cmd_->DrawInstanced(3, 1, 0, 0);
+            auto toPres = transition(backbuffers_[fi].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+            cmd_->ResourceBarrier(1, &toPres);
+        }
+    } else if (pso_ && workOut_) {
+        cmd_->SetComputeRootSignature(rootSig_.Get());
+        cmd_->SetComputeRootConstantBufferView(0, cb_->GetGPUVirtualAddress());
+        D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpu;
+        uavGpu.ptr += 5u * descStride_;
+        cmd_->SetComputeRootDescriptorTable(1, srvGpu);
+        cmd_->SetComputeRootDescriptorTable(2, uavGpu);
+        cmd_->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1);
+    }
+
+    if (probePso_ && probeBuf_) {
+        D3D12_GPU_DESCRIPTOR_HANDLE pUavGpu = srvGpu;
+        pUavGpu.ptr += 6u * descStride_;
+        cmd_->SetComputeRootSignature(rootSig_.Get());
+        cmd_->SetPipelineState(probePso_.Get());
+        cmd_->SetComputeRootConstantBufferView(0, probeCb_->GetGPUVirtualAddress());
+        cmd_->SetComputeRootDescriptorTable(1, srvGpu);
+        cmd_->SetComputeRootDescriptorTable(2, pUavGpu);
+        cmd_->Dispatch(8, 5, 1);
+        auto toCopy = transition(probeBuf_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd_->ResourceBarrier(1, &toCopy);
+        cmd_->CopyBufferRegion(probeReadback_[0].Get(), 0, probeBuf_.Get(), 0, 64ull * 36ull * sizeof(float));
+        auto backUav = transition(probeBuf_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        cmd_->ResourceBarrier(1, &backUav);
+    }
+
+    if (FAILED(cmd_->Close())) {
+        return false;
+    }
+    ID3D12CommandList* lists[] = {cmd_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+    const bool ok = waitGpu(2000);
+
+    // Clear descriptor caches so the first live WGC frame binds the real source cleanly.
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        cachedSrc_[i] = nullptr;
+        cachedSrcFmt_[i] = DXGI_FORMAT_UNKNOWN;
+        cachedOut_[i] = nullptr;
+        cachedProbeUav_[i] = false;
+        probePending_[i] = false;
+        probeDiscarded_[i] = false;
+        probeFence_[i] = 0;
+    }
+    probeSlot_ = 0;
+    return ok;
 }
 
 bool RotOverlayDx12::latestPresentId(uint32_t& id) const
@@ -800,7 +1034,7 @@ bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = heap_->GetCPUDescriptorHandleForHeapStart();
     D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = srvCpu;
-    uavCpu.ptr += 3u * descStride_;
+    uavCpu.ptr += 5u * descStride_;
     D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
     srvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -813,7 +1047,12 @@ bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
     if (!useGraphics) device_->CreateUnorderedAccessView(workOut_.Get(), nullptr, &uavd, uavCpu);
 
     auto c = buildConstants(width, height, delta, cfg, passthrough);
-    const bool updateHistory = prepareHistory(srcTex.Get(), srvCpu, srvd, c, cfg.staticHud, captureTimeSec);
+    const bool updateHistory = prepareHistory(srcTex.Get(), srvCpu, srvd, c, (cfg.staticHud || cfg.temporal()) && !passthrough, captureTimeSec);
+    if (!prepareAux(cfg,c,updateHistory)) {
+        lastError_ = "Cannot allocate matching reconstruction textures";
+        submissionFailed_ = true;
+        return false;
+    }
     std::memcpy(cbMapped_, &c, sizeof(c));
 
     ComPtr<ID3D12QueryHeap> qh;
@@ -834,12 +1073,13 @@ bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
     D3D12_TEXTURE_COPY_LOCATION ud{srcTex.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
     cmd_->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
     auto toSrv = transition(srcTex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, useGraphics
-        ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     cmd_->ResourceBarrier(1, &toSrv);
 
     ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
     cmd_->SetDescriptorHeaps(1, heaps);
     const auto srvGpu = heap_->GetGPUDescriptorHandleForHeapStart();
+    recordAux(0,srcTex.Get(),c,updateHistory,useGraphics ? gfxPso_.Get() : pso_.Get(),false);
     if (useGraphics) {
         const D3D12_VIEWPORT viewport{0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f};
         const D3D12_RECT scissor{0, 0, LONG(width), LONG(height)};
@@ -855,7 +1095,7 @@ bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
         cmd_->SetComputeRootSignature(rootSig_.Get());
         cmd_->SetComputeRootConstantBufferView(0, cb_->GetGPUVirtualAddress());
         D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = srvGpu;
-        uavGpu.ptr += 3u * descStride_;
+        uavGpu.ptr += 5u * descStride_;
         cmd_->SetComputeRootDescriptorTable(1, srvGpu);
         cmd_->SetComputeRootDescriptorTable(2, uavGpu);
 
@@ -883,7 +1123,7 @@ bool RotOverlayDx12::runOffscreenTest(uint32_t width, uint32_t height,
     }
 
     if (updateHistory) copyHistory(srcTex.Get(), useGraphics
-        ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        ? D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     auto* output = useGraphics ? renderTarget.Get() : workOut_.Get();
     const auto outputState = useGraphics ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     auto toCopy = transition(output, outputState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -946,6 +1186,7 @@ void RotOverlayDx12::shutdown()
     for (uint32_t i = 0; i < kFrames; ++i) {
         probeReadback_[i].Reset();
         probePending_[i] = false;
+        probeDiscarded_[i] = false;
         probeFence_[i] = 0;
     }
     rtvHeap_.Reset();
@@ -966,6 +1207,16 @@ void RotOverlayDx12::shutdown()
     }
     directRtv_ = false;
     for (auto& image : history_) image.Reset();
+    for (auto& image : masks_) image.Reset();
+    for (auto& image : pull_) image.Reset();
+    for (auto& image : push_) image.Reset();
+    for (auto& pass : auxPso_) pass.Reset();
+    continuity_.Reset();
+    queries_.Reset();
+    timestamps_.Reset();
+    timerFence_[0] = timerFence_[1] = frequency_ = droppedProbes_ = 0;
+    depth_ = maskIndex_ = 0;
+    auxValid_ = false;
     historyCount_ = historySlot_ = 0;
     historyTime_ = 0;
     probeSlot_ = 0;

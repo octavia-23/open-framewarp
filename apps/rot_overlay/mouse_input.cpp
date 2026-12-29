@@ -177,6 +177,7 @@ void MouseTracker::recordDelta(double tSec, int32_t dx, int32_t dy)
         ring_[writeIdx_ % kRingSize] = Sample{tSec, cumYaw_, cumPitch_};
         ++writeIdx_;
         sampleCount_.fetch_add(1, std::memory_order_relaxed);
+        if (dx != 0) rawTotalDx_.fetch_add(static_cast<int64_t>(dx), std::memory_order_relaxed);
     }
     if (inputEvent_ && (dx != 0 || dy != 0)) {
         SetEvent(static_cast<HANDLE>(inputEvent_));
@@ -191,10 +192,11 @@ void MouseTracker::resetWarpDelta()
     lastConsumedYaw_ = resumeBaseline_.cumYawRad;
     lastConsumedPitch_ = resumeBaseline_.cumPitchRad;
     leakyYaw_ = leakyPitch_ = 0.0;
+    anchorCapture_ = anchorStart_ = 0.0;
     lastSampleTime_ = 0.0;
 }
 
-AngleDelta MouseTracker::sampleWarpDelta(double nowSec, double* latestReportTimeSec)
+AngleDelta MouseTracker::sampleWarpDelta(double nowSec, double* latestReportTimeSec, double captureTimeSec)
 {
     std::lock_guard lock(historyMutex_);
     if (nowSec < 0.0) {
@@ -215,11 +217,21 @@ AngleDelta MouseTracker::sampleWarpDelta(double nowSec, double* latestReportTime
 
     double yaw = 0.0;
     double pitch = 0.0;
+    // Anchor only calibrated captures. A repeated capture keeps its input
+    // baseline even if a newer calibration result arrives between presents.
+    if (!(captureTimeSec > 0 && captureTimeSec <= nowSec && nowSec - captureTimeSec <= 0.25))
+        anchorCapture_ = anchorStart_ = captureTimeSec = 0;
     if (delayLocked_.load(std::memory_order_relaxed)) {
-        const double targetT = nowSec - (delayMs_.load(std::memory_order_relaxed) * 0.001);
+        const double delay = delayMs_.load(std::memory_order_relaxed) * 0.001;
+        if (captureTimeSec && captureTimeSec != anchorCapture_) {
+            const bool continuous = captureTimeSec > anchorCapture_ && captureTimeSec - anchorCapture_ <= 0.25;
+            anchorStart_ = continuous ? std::max(anchorStart_, captureTimeSec - delay) : captureTimeSec - delay;
+            anchorCapture_ = captureTimeSec;
+        }
+        const double targetT = captureTimeSec ? anchorStart_ : nowSec - delay;
         const uint64_t avail = std::min<uint64_t>(w - resumeIndex_, kRingSize);
         // Never look back into a pause, even if it was shorter than the delay.
-        Sample past = resumeIndex_ && w - resumeIndex_ <= kRingSize
+        Sample past = w - resumeIndex_ <= kRingSize
             ? resumeBaseline_ : ring_[(w - avail) % kRingSize];
         for (uint64_t back = 1; back <= avail; ++back) {
             const Sample s = ring_[(w - back) % kRingSize];

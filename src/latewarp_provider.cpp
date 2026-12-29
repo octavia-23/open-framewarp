@@ -154,24 +154,6 @@ int32_t validateSubrect(const char* name,
         return -7;
     }
 
-    if (sub.baseX != 0 || sub.baseY != 0) {
-        char buf[224];
-        std::snprintf(buf, sizeof(buf),
-                      "%s subrect non-zero origin (%d,%d) is unsupported by current Dx12FrameWarp shaders",
-                      name, sub.baseX, sub.baseY);
-        outErr = buf;
-        return -8;
-    }
-
-    if (sub.width != expectedW || sub.height != expectedH) {
-        char buf[224];
-        std::snprintf(buf, sizeof(buf),
-                      "%s cropped subrect (%ux%u) does not match expected extent (%ux%u); unsupported by current Dx12FrameWarp shaders",
-                      name, sub.width, sub.height, expectedW, expectedH);
-        outErr = buf;
-        return -8;
-    }
-
     return 0;
 }
 
@@ -195,6 +177,10 @@ int32_t evaluateLocked(OpenReflexLatewarpHandle_T* handle,
         return -3;
     }
 
+    if (ex && (!desc->width || !desc->height)) {
+        handle->lastError = "Base width and height must be non-zero";
+        return -1;
+    }
     const uint32_t depW = (desc->depthWidth != 0u) ? desc->depthWidth : desc->width;
     const uint32_t depH = (desc->depthHeight != 0u) ? desc->depthHeight : desc->height;
     uint32_t evalFlags = OPEN_REFLEX_EVAL_FLAG_NONE;
@@ -219,13 +205,6 @@ int32_t evaluateLocked(OpenReflexLatewarpHandle_T* handle,
         }
         renderedJitter = {ex->renderedJitterX, ex->renderedJitterY};
         targetJitter = {ex->targetJitterX, ex->targetJitterY};
-
-        const bool hasNonZeroJitter = (renderedJitter.x != 0.0f || renderedJitter.y != 0.0f ||
-                                       targetJitter.x != 0.0f || targetJitter.y != 0.0f);
-        if (hasNonZeroJitter && desc->isRenderedFrame == 0u && desc->matrixBuffer != nullptr) {
-            handle->lastError = "Non-zero projection jitter requires 4 CPU camera matrix pointers (cannot unjitter precomputed GPU matrixBuffer)";
-            return -9;
-        }
 
         std::string err;
         int32_t rc = validateSubrect("hudless", desc->hudless, ex->hudlessSubrect, desc->width, desc->height, false, err);
@@ -264,10 +243,10 @@ int32_t evaluateLocked(OpenReflexLatewarpHandle_T* handle,
     }
 
     open_reflex::WarpDispatchConfig cfg{};
-    cfg.width = desc->width;
-    cfg.height = desc->height;
-    cfg.depthWidth = depW;
-    cfg.depthHeight = depH;
+    cfg.width = ex && ex->outputSubrect.width ? ex->outputSubrect.width : desc->width;
+    cfg.height = ex && ex->outputSubrect.height ? ex->outputSubrect.height : desc->height;
+    cfg.depthWidth = ex && ex->depthSubrect.width ? ex->depthSubrect.width : depW;
+    cfg.depthHeight = ex && ex->depthSubrect.height ? ex->depthSubrect.height : depH;
     cfg.noiseSeed = desc->frameId * 257u + 1u;
     cfg.renderedProjectionJitter = renderedJitter;
     cfg.targetProjectionJitter = targetJitter;
@@ -323,6 +302,21 @@ int32_t evaluateLocked(OpenReflexLatewarpHandle_T* handle,
     res.ui = desc->uiColorAlpha;
     res.noWarpMask = desc->noWarpMask;
     res.matrixBuffer = (desc->isRenderedFrame == 0u) ? desc->matrixBuffer : nullptr;
+    res.matrixRenderedJitter = renderedJitter;
+    res.matrixTargetJitter = targetJitter;
+    if (ex) {
+        const auto region = [&](const OpenReflexLatewarpSubrect& r) -> open_reflex::Dx12Rect {
+            if (isSubrectZero(r)) return {0, 0, desc->width, desc->height};
+            return {static_cast<uint32_t>(r.baseX), static_cast<uint32_t>(r.baseY), r.width, r.height};
+        };
+        res.hudlessRect = region(ex->hudlessSubrect);
+        res.outputRect = region(ex->outputSubrect);
+        res.depthRect = {static_cast<uint32_t>(ex->depthSubrect.baseX),
+                         static_cast<uint32_t>(ex->depthSubrect.baseY), cfg.depthWidth, cfg.depthHeight};
+        if (res.backbuffer) res.backbufferRect = region(ex->backbufferSubrect);
+        if (res.ui) res.uiRect = region(ex->uiColorAlphaSubrect);
+        if (res.noWarpMask) res.maskRect = region(ex->noWarpMaskSubrect);
+    }
     if (desc->structSize == sizeof(OpenReflexLatewarpEvalDesc)) {
         res.colorFlags = desc->colorFlags;
     }

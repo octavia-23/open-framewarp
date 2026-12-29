@@ -1,18 +1,23 @@
 diff --git a/OptiScaler/framegen/reprojection/Reprojection_Dx12.cpp b/OptiScaler/framegen/reprojection/Reprojection_Dx12.cpp
-index 13f7095..15c08cc 100644
+index 13f7095..12aa4f2 100644
 --- a/OptiScaler/framegen/reprojection/Reprojection_Dx12.cpp
 +++ b/OptiScaler/framegen/reprojection/Reprojection_Dx12.cpp
-@@ -13,6 +13,9 @@
+@@ -13,6 +13,14 @@
  
  void Reprojection_Dx12::ReleaseObjects()
  {
 +    _openReflex.reset();
 +    _openReflexLoadAttempted = false;
++    _openReflexLastApplied = false;
++    _openReflexLoggedOnce = false;
++    _openReflexFrames = 0;
++    _openReflexApplied = 0;
++    _openReflexFallbacks.clear();
 +
      for (size_t i = 0; i < BUFFER_COUNT; i++)
      {
          DeferredRelease::Release(_uiCommandAllocator[i]);
-@@ -236,6 +239,101 @@ std::optional<double> Reprojection_Dx12::ReadGpuTime(void* commandQueue)
+@@ -236,6 +244,225 @@ std::optional<double> Reprojection_Dx12::ReadGpuTime(void* commandQueue)
      return std::nullopt;
  }
  
@@ -28,14 +33,100 @@ index 13f7095..15c08cc 100644
 +    return true;
 +}
 +
++static void OpenReflexDx12ModuleAnchor() {}
++
++static std::string JoinPathsForLog(const std::vector<std::wstring>& paths)
++{
++    std::string out;
++    for (size_t i = 0; i < paths.size(); ++i)
++    {
++        if (i > 0) out += ", ";
++        out += wstring_to_string(paths[i]);
++    }
++    return out;
++}
++
++void Reprojection_Dx12::TryLoadOpenReflex()
++{
++    if (_openReflexLoadAttempted || !_gameCommandQueue)
++        return;
++
++    _openReflexLoadAttempted = true;
++    std::vector<std::wstring> searched;
++    bool fromEnv = false;
++    const auto resolved = open_reflex::optiscaler::resolveProviderDllPath(
++        L"OPEN_REFLEX_OPTISCALER_DLL", L"open_latewarp_provider.dll",
++        reinterpret_cast<const void*>(&OpenReflexDx12ModuleAnchor), searched, &fromEnv);
++    if (resolved.empty())
++    {
++        LOG_INFO("OpenReflex [DX12]: open_latewarp_provider.dll not found (searched: {}); using native Reprojection",
++                 JoinPathsForLog(searched));
++        return;
++    }
++
++    auto bridge = std::make_unique<open_reflex::optiscaler::PresentBridge>();
++    if (bridge->load(resolved.c_str(), _gameCommandQueue))
++    {
++        LOG_INFO("OpenReflex [DX12]: loaded {} ({})", wstring_to_string(bridge->loadedPath()),
++                 fromEnv ? "env override" : "auto-discovered");
++        _openReflex = std::move(bridge);
++    }
++    else
++    {
++        LOG_WARN("OpenReflex [DX12]: failed to load {} ({})", wstring_to_string(resolved),
++                 fromEnv ? "env override" : "auto-discovered");
++    }
++}
++
++void Reprojection_Dx12::RecordOpenReflexStatus(bool applied, const char* reason)
++{
++    if (!_openReflex)
++        return;
++
++    ++_openReflexFrames;
++    if (applied)
++        ++_openReflexApplied;
++    else if (reason && reason[0])
++        ++_openReflexFallbacks[reason];
++
++    const bool stateChanged = !_openReflexLoggedOnce || (applied != _openReflexLastApplied);
++    const bool periodic = (_openReflexFrames % 300u) == 0u;
++    if (!stateChanged && !periodic)
++        return;
++
++    std::string_view topReason = "none";
++    uint64_t topCount = 0;
++    for (const auto& [key, count] : _openReflexFallbacks)
++    {
++        if (count > topCount)
++        {
++            topReason = key;
++            topCount = count;
++        }
++    }
++
++    LOG_INFO("OpenReflex [DX12 {}]: state={} applied={}/{} top_fallback={}({})",
++             _openReflex->lastFormatLabel(), applied ? "active" : "fallback",
++             _openReflexApplied, _openReflexFrames, topReason, topCount);
++
++    _openReflexLoggedOnce = true;
++    _openReflexLastApplied = applied;
++    if (periodic)
++        _openReflexFallbacks.clear();
++}
++
 +bool Reprojection_Dx12::TryOpenReflex(const ReprojectionParams& params, const Dx12Resource& hudless,
-+                                       const Dx12Resource& depth, const Dx12Resource* ui)
++                                       const Dx12Resource& depth, const Dx12Resource* ui, const char*& failReason)
 +{
 +    namespace bridge = open_reflex::optiscaler;
-+    if (!_openReflex || !_swapChain || !_gameCommandQueue || params.FakeFrame != FrameRendered ||
-+        params.LatchSource != LatchCamera || !params.RenderedCameraSeq || !params.DepthWarp ||
-+        params.CameraTranslation == TranslationOrbit)
-+        return false;
++    failReason = "none";
++    if (!_openReflex) { failReason = "notLoaded"; return false; }
++    if (!_swapChain || !_gameCommandQueue) { failReason = "swapchainUnavailable"; return false; }
++    if (params.FakeFrame != FrameRendered) { failReason = "generatedFrame"; return false; }
++    if (params.LatchSource != LatchCamera) { failReason = "notCameraLatch"; return false; }
++    if (!params.RenderedCameraSeq) { failReason = "noRenderedSeq"; return false; }
++    if (!params.DepthWarp) { failReason = "noDepthWarp"; return false; }
++    if (params.CameraTranslation == TranslationOrbit) { failReason = "orbitCamera"; return false; }
 +
 +    std::array<bridge::Axis, 3> source = {{
 +        { params.CameraRight.x, params.CameraRight.y, params.CameraRight.z },
@@ -46,16 +137,27 @@ index 13f7095..15c08cc 100644
 +    bridge::Axis worldPosition{};
 +    const auto sequence = CameraLatch::getInstance().readNewest(
 +        worldPosition.data(), target[0].data(), target[1].data(), target[2].data());
-+    if (!sequence || static_cast<int32_t>(sequence - params.RenderedCameraSeq) <= 0 ||
-+        (params.TargetCameraSeq && sequence != params.TargetCameraSeq))
++    if (!sequence || static_cast<int32_t>(sequence - params.RenderedCameraSeq) <= 0)
++    {
++        failReason = "noNewerCamera";
 +        return false;
++    }
++    if (params.TargetCameraSeq && sequence != params.TargetCameraSeq)
++    {
++        failReason = "cameraSeqMismatch";
++        return false;
++    }
 +    for (auto& coordinate : target[0]) coordinate *= params.LiveRightSign;
 +    for (auto& coordinate : target[1]) coordinate *= params.LiveUpSign;
 +    if (!bridge::normalizeBasis(source) || !bridge::normalizeBasis(target) ||
-+        !bridge::sameHandedness(source, target)) return false;
++        !bridge::sameHandedness(source, target))
++    {
++        failReason = "badBasisOrHandedness";
++        return false;
++    }
 +    const float rotationCos = (bridge::dot(source[0], target[0]) + bridge::dot(source[1], target[1]) +
 +                               bridge::dot(source[2], target[2]) - 1.0f) * 0.5f;
-+    if (rotationCos < 0.819f) return false;
++    if (rotationCos < 0.819f) { failReason = "rotationTooLarge"; return false; }
 +
 +    const bridge::Axis relative = {
 +        worldPosition[0] * params.LivePositionSign - params.CameraPosition.x,
@@ -63,33 +165,55 @@ index 13f7095..15c08cc 100644
 +        worldPosition[2] * params.LivePositionSign - params.CameraPosition.z,
 +    };
 +    const float move = std::sqrt(bridge::dot(relative, relative));
-+    if (!std::isfinite(move) || (params.MaxCameraMove > 0.0f && move > params.MaxCameraMove)) return false;
++    if (!std::isfinite(move) || (params.MaxCameraMove > 0.0f && move > params.MaxCameraMove))
++    {
++        failReason = "moveTooLarge";
++        return false;
++    }
 +    const float scale = params.CameraTranslation == TranslationFull ? params.CameraPosition.w : 0.0f;
-+    if (!std::isfinite(scale) || scale < 0.0f) return false;
++    if (!std::isfinite(scale) || scale < 0.0f) { failReason = "badScaleOrProj"; return false; }
 +
 +    const auto sourceView = bridge::viewMatrix(source, {});
 +    const auto targetView = bridge::viewMatrix(target, {relative[0] * scale, relative[1] * scale, relative[2] * scale});
 +    bridge::Matrix projection{};
 +    if (!bridge::projectionMatrix(params.TanHalfFovX, params.TanHalfFovY, params.CameraNear,
-+                                  params.CameraFar, params.InvertedDepth != 0, projection)) return false;
++                                  params.CameraFar, params.InvertedDepth != 0, projection))
++    {
++        failReason = "badScaleOrProj";
++        return false;
++    }
 +
 +    ID3D12Resource* hudlessRes = hudless.copy ? hudless.copy : hudless.resource;
 +    ID3D12Resource* depthRes = depth.copy ? depth.copy : depth.resource;
 +    if (!IsFullResourceExtent(hudless, hudlessRes) || !IsFullResourceExtent(depth, depthRes))
++    {
++        failReason = "subrect";
 +        return false;
++    }
 +
 +    ID3D12Resource* uiRes = nullptr;
 +    if (ui)
 +    {
 +        uiRes = ui->copy ? ui->copy : ui->resource;
 +        if (!IsFullResourceExtent(*ui, uiRes))
++        {
++            failReason = "subrect";
 +            return false;
++        }
 +    }
 +
 +    Microsoft::WRL::ComPtr<IDXGISwapChain3> swapchain;
-+    if (FAILED(_swapChain->QueryInterface(IID_PPV_ARGS(&swapchain)))) return false;
++    if (FAILED(_swapChain->QueryInterface(IID_PPV_ARGS(&swapchain))))
++    {
++        failReason = "swapchainUnavailable";
++        return false;
++    }
 +    Microsoft::WRL::ComPtr<ID3D12Resource> backbuffer;
-+    if (FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer)))) return false;
++    if (FAILED(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&backbuffer))))
++    {
++        failReason = "swapchainUnavailable";
++        return false;
++    }
 +
 +    bridge::PresentFrame frame{};
 +    frame.backbuffer = backbuffer.Get();
@@ -108,33 +232,22 @@ index 13f7095..15c08cc 100644
 +
 +    // Pending resource copies belong to the same direct queue and must precede the warp.
 +    SubmitSCCommandList(GetIndex());
-+    return _openReflex->apply(_gameCommandQueue, frame);
++    if (!_openReflex->apply(_gameCommandQueue, frame))
++    {
++        failReason = _openReflex->lastFailReason();
++        return false;
++    }
++    return true;
 +}
 +
  bool Reprojection_Dx12::Present()
  {
      auto fIndex = GetIndex();
-@@ -246,27 +344,65 @@ bool Reprojection_Dx12::Present()
+@@ -246,43 +473,76 @@ bool Reprojection_Dx12::Present()
      _timeSinceSimStart = Util::GetTimestamp() - mouseDeltaSinceSim.startTimestampNs;
  
      _reprojectionActive = IsActive();
-+    if (!_openReflexLoadAttempted && _gameCommandQueue)
-+    {
-+        _openReflexLoadAttempted = true;
-+        wchar_t path[32768]{};
-+        const DWORD pathLength = GetEnvironmentVariableW(L"OPEN_REFLEX_OPTISCALER_DLL", path, ARRAYSIZE(path));
-+        if (pathLength > 0 && pathLength < ARRAYSIZE(path))
-+        {
-+            auto bridge = std::make_unique<open_reflex::optiscaler::PresentBridge>();
-+            if (bridge->load(path, _gameCommandQueue))
-+            {
-+                _openReflex = std::move(bridge);
-+                LOG_INFO("Loaded the experimental Open Reflex DX12 reprojection provider");
-+            }
-+            else
-+                LOG_WARN("Could not load the Open Reflex DX12 reprojection provider");
-+        }
-+    }
++    TryLoadOpenReflex();
  
 -    // 1. Dispatch custom UI and Hudless shaders
 -    if (Config::Instance()->FGDrawUIOverFG.value_or_default())
@@ -183,6 +296,7 @@ index 13f7095..15c08cc 100644
 +
 +    bool uiDispatched = false;
 +    bool openReflexApplied = false;
++    const char* openReflexReason = "pausedOrInactive";
 +    const bool deferUiForOpenReflex = _openReflex != nullptr && IsActive() && !IsPaused();
 +    if (!deferUiForOpenReflex && hasUi)
 +    {
@@ -193,16 +307,38 @@ index 13f7095..15c08cc 100644
      if (IsActive() && !IsPaused())
      {
          auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
-@@ -281,8 +417,6 @@ bool Reprojection_Dx12::Present()
+         auto depth = GetResource(FG_ResourceType::Depth, fIndex);
+         auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+-        if (hudless && (hudless->validity != FG_ResourceValidity::ValidNow) && depth &&
+-            (depth->validity != FG_ResourceValidity::ValidNow))
++        if (!hudless || (hudless->validity == FG_ResourceValidity::ValidNow))
++        {
++            openReflexReason = "noHudless";
++        }
++        else if (!depth || (depth->validity == FG_ResourceValidity::ValidNow))
++        {
++            openReflexReason = "noDepth";
++        }
++        else
+         {
+             if (_reproject.get() == nullptr)
+             {
+                 _reproject = std::make_unique<Reproject_Dx12>("Reproject", _device);
++                openReflexReason = "reprojectInit";
              }
-             else if (_reproject->IsInit())
+-            else if (_reproject->IsInit())
++            else if (!_reproject->IsInit())
++            {
++                openReflexReason = "reprojectInit";
++            }
++            else
              {
 -                auto commandList = GetSCCommandList(fIndex);
 -
                  ReprojectionParams params {};
  
                  // The GPU waits for the camera of the next frame, not this present
-@@ -330,15 +464,32 @@ bool Reprojection_Dx12::Present()
+@@ -330,15 +590,41 @@ bool Reprojection_Dx12::Present()
  
                  _reproject->FilloutStruct(data, params);
                  CameraScan::OnReprojectionFrame(_reproject->WantsGameCamera(), _reproject->NewerCameraReliable());
@@ -211,8 +347,15 @@ index 13f7095..15c08cc 100644
 -                                     velocityState);
 -
 -                _reprojectionActive = !_reproject->IsBypassed();
-+                openReflexApplied =
-+                    !cameraHeld && TryOpenReflex(params, *hudless, *depth, hasUi ? &uiSnapshot : nullptr);
++                if (cameraHeld)
++                {
++                    openReflexReason = "cameraHeld";
++                }
++                else
++                {
++                    openReflexApplied =
++                        TryOpenReflex(params, *hudless, *depth, hasUi ? &uiSnapshot : nullptr, openReflexReason);
++                }
 +                if (!openReflexApplied)
 +                {
 +                    if (!uiDispatched && hasUi)
@@ -234,6 +377,8 @@ index 13f7095..15c08cc 100644
          }
      }
  
++    RecordOpenReflexStatus(openReflexApplied, openReflexReason);
++
 +    if (!uiDispatched && !openReflexApplied && hasUi)
 +        dispatchUiOverlay();
 +
@@ -241,10 +386,10 @@ index 13f7095..15c08cc 100644
      if (_uiCommandListResetted[fIndex])
      {
 diff --git a/OptiScaler/framegen/reprojection/Reprojection_Dx12.h b/OptiScaler/framegen/reprojection/Reprojection_Dx12.h
-index e1fbbe5..aba6a6e 100644
+index e1fbbe5..19f3216 100644
 --- a/OptiScaler/framegen/reprojection/Reprojection_Dx12.h
 +++ b/OptiScaler/framegen/reprojection/Reprojection_Dx12.h
-@@ -2,10 +2,17 @@
+@@ -2,10 +2,24 @@
  
  #include <framegen/IFGFeature_Dx12.h>
  #include <shaders/reproject/CameraGate_Dx12.h>
@@ -255,21 +400,41 @@ index e1fbbe5..aba6a6e 100644
      std::unique_ptr<CameraGate_Dx12> _cameraGate;
 +    std::unique_ptr<open_reflex::optiscaler::PresentBridge> _openReflex;
 +    bool _openReflexLoadAttempted = false;
++    bool _openReflexLastApplied = false;
++    bool _openReflexLoggedOnce = false;
++    uint64_t _openReflexFrames = 0;
++    uint64_t _openReflexApplied = 0;
++    std::unordered_map<std::string_view, uint64_t> _openReflexFallbacks;
 +
++    void TryLoadOpenReflex();
++    void RecordOpenReflexStatus(bool applied, const char* reason);
 +    bool TryOpenReflex(const ReprojectionParams& params, const Dx12Resource& hudless, const Dx12Resource& depth,
-+                       const Dx12Resource* ui);
++                       const Dx12Resource* ui, const char*& failReason);
 +
  
    protected:
      void ReleaseObjects() override final;
 diff --git a/OptiScaler/framegen/reprojection/Reprojection_Vk.cpp b/OptiScaler/framegen/reprojection/Reprojection_Vk.cpp
-index c0afe9d..219df74 100644
+index c0afe9d..2179b98 100644
 --- a/OptiScaler/framegen/reprojection/Reprojection_Vk.cpp
 +++ b/OptiScaler/framegen/reprojection/Reprojection_Vk.cpp
-@@ -142,6 +142,141 @@ VkResult Reprojection_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pP
+@@ -142,6 +142,244 @@ VkResult Reprojection_Vk::QueuePresent(VkQueue queue, const VkPresentInfoKHR* pP
      return present(queue, &presentInfo);
  }
  
++static void OpenReflexVkModuleAnchor() {}
++
++static std::string JoinVkPathsForLog(const std::vector<std::wstring>& paths)
++{
++    std::string out;
++    for (size_t i = 0; i < paths.size(); ++i)
++    {
++        if (i > 0) out += ", ";
++        out += wstring_to_string(paths[i]);
++    }
++    return out;
++}
++
 +void Reprojection_Vk::TryLoadOpenReflexVk()
 +{
 +    if (_openReflexVkLoadAttempted || _device == VK_NULL_HANDLE || _physicalDevice == VK_NULL_HANDLE)
@@ -277,12 +442,29 @@ index c0afe9d..219df74 100644
 +
 +    _openReflexVkLoadAttempted = true;
 +
-+    wchar_t dllPath[32768] {};
-+    wchar_t spvDir[32768] {};
-+    const DWORD dllLen = GetEnvironmentVariableW(L"OPEN_REFLEX_OPTISCALER_VK_DLL", dllPath, ARRAYSIZE(dllPath));
-+    const DWORD spvLen = GetEnvironmentVariableW(L"OPEN_REFLEX_OPTISCALER_VK_SPV_DIR", spvDir, ARRAYSIZE(spvDir));
-+    if (dllLen == 0 || dllLen >= ARRAYSIZE(dllPath) || spvLen == 0 || spvLen >= ARRAYSIZE(spvDir))
++    std::vector<std::wstring> searchedDll;
++    std::vector<std::wstring> searchedSpv;
++    bool dllFromEnv = false;
++    bool spvFromEnv = false;
++    const auto dllPath = open_reflex::optiscaler::vk::resolveProviderDllPath(
++        L"OPEN_REFLEX_OPTISCALER_VK_DLL", L"open_latewarp_provider_vk.dll",
++        reinterpret_cast<const void*>(&OpenReflexVkModuleAnchor), searchedDll, &dllFromEnv);
++    if (dllPath.empty())
++    {
++        LOG_INFO("OpenReflex [VK]: open_latewarp_provider_vk.dll not found (searched: {}); using native Reprojection",
++                 JoinVkPathsForLog(searchedDll));
 +        return;
++    }
++
++    const auto spvDir = open_reflex::optiscaler::vk::resolveSpirvDirPath(
++        L"OPEN_REFLEX_OPTISCALER_VK_SPV_DIR", dllPath,
++        reinterpret_cast<const void*>(&OpenReflexVkModuleAnchor), searchedSpv, &spvFromEnv);
++    if (spvDir.empty())
++    {
++        LOG_WARN("OpenReflex [VK]: found {} but shaders/latewarp_gather.comp.spv not found (searched: {})",
++                 wstring_to_string(dllPath), JoinVkPathsForLog(searchedSpv));
++        return;
++    }
 +
 +    bool hasInt64Atomics = false;
 +    VkPhysicalDeviceProperties props {};
@@ -296,35 +478,89 @@ index c0afe9d..219df74 100644
 +    }
 +
 +    auto bridge = std::make_unique<open_reflex::optiscaler::vk::PresentBridgeVk>();
-+    if (bridge->load(dllPath, spvDir, _physicalDevice, _device, &VulkanHooks::GetDeviceProcAddr,
++    if (bridge->load(dllPath.c_str(), spvDir.c_str(), _physicalDevice, _device, &VulkanHooks::GetDeviceProcAddr,
 +                     &vkGetPhysicalDeviceMemoryProperties, &vkGetPhysicalDeviceProperties, hasInt64Atomics))
 +    {
++        LOG_INFO("OpenReflex [VK {}]: loaded {} ({}) with shaders {} ({})",
++                 bridge->usingScatter64() ? "64-bit" : "32-bit",
++                 wstring_to_string(bridge->loadedPath()), dllFromEnv ? "env override" : "auto-discovered",
++                 wstring_to_string(bridge->loadedSpirvDir()), spvFromEnv ? "env override" : "auto-discovered");
 +        _openReflexVk = std::move(bridge);
-+        LOG_INFO("Loaded the experimental Open Reflex Vulkan reprojection provider");
 +    }
 +    else
 +    {
-+        LOG_WARN("Could not load the Open Reflex Vulkan reprojection provider");
++        LOG_WARN("OpenReflex [VK]: failed to load {} with shaders {}",
++                 wstring_to_string(dllPath), wstring_to_string(spvDir));
 +    }
++}
++
++void Reprojection_Vk::RecordOpenReflexVkStatus(bool applied, const char* reason)
++{
++    if (!_openReflexVk)
++        return;
++
++    ++_openReflexVkFrames;
++    if (applied)
++        ++_openReflexVkApplied;
++    else if (reason && reason[0])
++        ++_openReflexVkFallbacks[reason];
++
++    const bool stateChanged = !_openReflexVkLoggedOnce || (applied != _openReflexVkLastApplied);
++    const bool periodic = (_openReflexVkFrames % 300u) == 0u;
++    if (!stateChanged && !periodic)
++        return;
++
++    std::string_view topReason = "none";
++    uint64_t topCount = 0;
++    for (const auto& [key, count] : _openReflexVkFallbacks)
++    {
++        if (count > topCount)
++        {
++            topReason = key;
++            topCount = count;
++        }
++    }
++
++    const bool hdr = (_swapchainFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
++    LOG_INFO("OpenReflex [VK {} {}]: state={} applied={}/{} top_fallback={}({})",
++             _openReflexVk->usingScatter64() ? "64-bit" : "32-bit", hdr ? "HDR" : "SDR",
++             applied ? "active" : "fallback", _openReflexVkApplied, _openReflexVkFrames, topReason, topCount);
++
++    _openReflexVkLoggedOnce = true;
++    _openReflexVkLastApplied = applied;
++    if (periodic)
++        _openReflexVkFallbacks.clear();
 +}
 +
 +bool Reprojection_Vk::TryOpenReflexVk(VkCommandBuffer cmdBuffer, uint32_t commandIndex,
 +                                      const ReprojectionParams& params, const VkFGResource& presented,
-+                                      const VkFGResource& hudless, const VkFGResource& depth)
++                                      const VkFGResource& hudless, const VkFGResource& depth,
++                                      const char*& failReason)
 +{
 +    namespace bridge = open_reflex::optiscaler::vk;
-+    if (!_openReflexVk || params.FakeFrame != FrameRendered || params.LatchSource != LatchCamera ||
-+        !params.RenderedCameraSeq || !params.DepthWarp || params.CameraTranslation == TranslationOrbit)
-+        return false;
++    failReason = "none";
++    if (!_openReflexVk) { failReason = "notLoaded"; return false; }
++    if (params.FakeFrame != FrameRendered) { failReason = "generatedFrame"; return false; }
++    if (params.LatchSource != LatchCamera) { failReason = "notCameraLatch"; return false; }
++    if (!params.RenderedCameraSeq) { failReason = "noRenderedSeq"; return false; }
++    if (!params.DepthWarp) { failReason = "noDepthWarp"; return false; }
++    if (params.CameraTranslation == TranslationOrbit) { failReason = "orbitCamera"; return false; }
 +
 +    // Open Reflex expects full-frame image extents (no cropped DRS subrects).
 +    if ((hudless.width && hudless.width != hudless.imageWidth) ||
 +        (hudless.height && hudless.height != hudless.imageHeight) ||
 +        (depth.width && depth.width != depth.imageWidth) ||
 +        (depth.height && depth.height != depth.imageHeight) ||
-+        hudless.imageWidth != _swapchainExtent.width || hudless.imageHeight != _swapchainExtent.height ||
-+        presented.view == VK_NULL_HANDLE || hudless.view == VK_NULL_HANDLE || depth.view == VK_NULL_HANDLE)
++        hudless.imageWidth != _swapchainExtent.width || hudless.imageHeight != _swapchainExtent.height)
++    {
++        failReason = "subrect";
 +        return false;
++    }
++    if (presented.view == VK_NULL_HANDLE || hudless.view == VK_NULL_HANDLE || depth.view == VK_NULL_HANDLE)
++    {
++        failReason = "noViews";
++        return false;
++    }
 +
 +    std::array<bridge::Axis, 3> source = {{
 +        { params.CameraRight.x, params.CameraRight.y, params.CameraRight.z },
@@ -335,20 +571,29 @@ index c0afe9d..219df74 100644
 +    bridge::Axis worldPosition {};
 +    const auto sequence = CameraLatch::getInstance().readNewest(
 +        worldPosition.data(), target[0].data(), target[1].data(), target[2].data());
-+    if (!sequence || static_cast<int32_t>(sequence - params.RenderedCameraSeq) <= 0 ||
-+        (params.TargetCameraSeq && sequence != params.TargetCameraSeq))
++    if (!sequence || static_cast<int32_t>(sequence - params.RenderedCameraSeq) <= 0)
++    {
++        failReason = "noNewerCamera";
 +        return false;
++    }
++    if (params.TargetCameraSeq && sequence != params.TargetCameraSeq)
++    {
++        failReason = "cameraSeqMismatch";
++        return false;
++    }
 +
 +    for (auto& coordinate : target[0]) coordinate *= params.LiveRightSign;
 +    for (auto& coordinate : target[1]) coordinate *= params.LiveUpSign;
 +    if (!bridge::normalizeBasis(source) || !bridge::normalizeBasis(target) ||
 +        !bridge::sameHandedness(source, target))
++    {
++        failReason = "badBasisOrHandedness";
 +        return false;
++    }
 +
 +    const float rotationCos = (bridge::dot(source[0], target[0]) + bridge::dot(source[1], target[1]) +
 +                               bridge::dot(source[2], target[2]) - 1.0f) * 0.5f;
-+    if (rotationCos < 0.819f)
-+        return false;
++    if (rotationCos < 0.819f) { failReason = "rotationTooLarge"; return false; }
 +
 +    const bridge::Axis relative = {
 +        worldPosition[0] * params.LivePositionSign - params.CameraPosition.x,
@@ -357,17 +602,22 @@ index c0afe9d..219df74 100644
 +    };
 +    const float move = std::sqrt(bridge::dot(relative, relative));
 +    if (!std::isfinite(move) || (params.MaxCameraMove > 0.0f && move > params.MaxCameraMove))
++    {
++        failReason = "moveTooLarge";
 +        return false;
++    }
 +    const float scale = params.CameraTranslation == TranslationFull ? params.CameraPosition.w : 0.0f;
-+    if (!std::isfinite(scale) || scale < 0.0f)
-+        return false;
++    if (!std::isfinite(scale) || scale < 0.0f) { failReason = "badScaleOrProj"; return false; }
 +
 +    const auto sourceView = bridge::viewMatrix(source, {});
 +    const auto targetView = bridge::viewMatrix(target, { relative[0] * scale, relative[1] * scale, relative[2] * scale });
 +    bridge::Matrix projection {};
 +    if (!bridge::projectionMatrix(params.TanHalfFovX, params.TanHalfFovY, params.CameraNear,
 +                                  params.CameraFar, params.InvertedDepth != 0, projection))
++    {
++        failReason = "badScaleOrProj";
 +        return false;
++    }
 +
 +    bridge::PresentFrameVk frame {};
 +    frame.backbuffer = presented.view;
@@ -385,7 +635,12 @@ index c0afe9d..219df74 100644
 +    frame.invertedDepth = params.InvertedDepth != 0;
 +    frame.hdrOutput = (_swapchainFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
 +
-+    return _openReflexVk->record(cmdBuffer, commandIndex, frame);
++    if (!_openReflexVk->record(cmdBuffer, commandIndex, frame))
++    {
++        failReason = _openReflexVk->lastFailReason();
++        return false;
++    }
++    return true;
 +}
 +
 +void Reprojection_Vk::RecoverUnsignaledFence(uint32_t commandIndex)
@@ -408,7 +663,7 @@ index c0afe9d..219df74 100644
  VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfoKHR* pPresentInfo)
  {
      auto mouseDeltaSinceSim = InputCollection::getInstance().readDeltaSinceSim(_frameCount);
-@@ -149,6 +284,8 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
+@@ -149,17 +387,30 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
  
      _reprojectionActive = IsActive();
  
@@ -416,8 +671,31 @@ index c0afe9d..219df74 100644
 +
      // Our command pool is for the game queue's family
      if (!IsActive() || IsPaused() || !_canReproject || queue != _gameQueue || pPresentInfo->swapchainCount != 1)
++    {
++        RecordOpenReflexVkStatus(false, !_canReproject ? "cannotReproject" : "pausedOrInactive");
          return VK_NULL_HANDLE;
-@@ -195,6 +332,10 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
++    }
+ 
+     auto fIndex = GetIndex();
+     auto hudless = GetResource(FG_ResourceType::HudlessColor, fIndex);
+     auto depth = GetResource(FG_ResourceType::Depth, fIndex);
+     auto velocity = GetResource(FG_ResourceType::Velocity, fIndex);
+ 
+-    if (!hudless || !depth || hudless->view == VK_NULL_HANDLE || depth->view == VK_NULL_HANDLE)
++    if (!hudless || hudless->view == VK_NULL_HANDLE)
++    {
++        RecordOpenReflexVkStatus(false, "noHudless");
++        return VK_NULL_HANDLE;
++    }
++    if (!depth || depth->view == VK_NULL_HANDLE)
++    {
++        RecordOpenReflexVkStatus(false, "noDepth");
+         return VK_NULL_HANDLE;
++    }
+ 
+     if (_reproject == nullptr)
+         _reproject = std::make_unique<Reproject_Vk>("Reproject", _device, _physicalDevice);
+@@ -195,6 +446,10 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
      if (cmdBuffer == VK_NULL_HANDLE)
          return VK_NULL_HANDLE;
  
@@ -428,14 +706,37 @@ index c0afe9d..219df74 100644
      const auto unblended = UnblendUi(cmdBuffer, fIndex);
  
      auto imageIndex = pPresentInfo->pImageIndices[0];
-@@ -227,14 +368,23 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
+@@ -206,14 +461,20 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
+     presented.imageWidth = presented.width = _swapchainExtent.width;
+     presented.imageHeight = presented.height = _swapchainExtent.height;
+ 
+-    // The begun command buffer is just reset on the next use
++    // The begun command buffer must be closed before leaving on error
+     if (!CopyImage(cmdBuffer, presented, _presentCopy, _swapchainFormat))
++    {
++        vkEndCommandBuffer(cmdBuffer);
++        RecordOpenReflexVkStatus(false, "copyFailed");
+         return VK_NULL_HANDLE;
++    }
+ 
+     // Hudless differing from the present only in sRGB is read with the present's encoding, like on DX12
+     if (hudless->format != _swapchainFormat && WithoutSrgb(hudless->format) == WithoutSrgb(_swapchainFormat) &&
+         !CopyImage(cmdBuffer, *hudless, _hudlessCopy, _swapchainFormat))
+     {
++        vkEndCommandBuffer(cmdBuffer);
++        RecordOpenReflexVkStatus(false, "copyFailed");
+         return VK_NULL_HANDLE;
+     }
+ 
+@@ -227,14 +488,25 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
      for (auto input : inputs)
          ImageBarrier(cmdBuffer, input->image, input->format, input->layout, readLayout);
  
 -    bool dispatched = _reproject->Dispatch(cmdBuffer, params, presented.view, _swapchainExtent, hudless->view,
 -                                           depth->view, velocity ? velocity->view : VK_NULL_HANDLE);
++    const char* openReflexReason = "none";
 +    const bool openReflexApplied =
-+        TryOpenReflexVk(cmdBuffer, commandIndex, params, presented, *hudless, *depth);
++        TryOpenReflexVk(cmdBuffer, commandIndex, params, presented, *hudless, *depth, openReflexReason);
 +    bool dispatched = openReflexApplied;
 +    if (!openReflexApplied)
 +    {
@@ -449,12 +750,13 @@ index c0afe9d..219df74 100644
      if (!dispatched)
 +    {
 +        vkEndCommandBuffer(cmdBuffer);
++        RecordOpenReflexVkStatus(false, openReflexReason);
          return VK_NULL_HANDLE;
 +    }
  
      // Only the reprojected area, the rest stays as the game made it
      VkImageBlit region {};
-@@ -244,16 +394,23 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
+@@ -244,16 +516,24 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
                               (int32_t) std::min(params.ScreenHeight, _swapchainExtent.height), 1 };
      region.dstOffsets[1] = region.srcOffsets[1];
  
@@ -475,18 +777,20 @@ index c0afe9d..219df74 100644
 +        LOG_ERROR("vkEndCommandBuffer error: {}", magic_enum::enum_name(endResult));
 +        if (openReflexApplied)
 +            _openReflexVk->discardSlot(commandIndex);
++        RecordOpenReflexVkStatus(false, "cmdEndFailed");
 +        return VK_NULL_HANDLE;
 +    }
  
      std::vector<VkPipelineStageFlags> waitStages(pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
  
-@@ -271,12 +428,15 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
+@@ -271,12 +551,17 @@ VkSemaphore Reprojection_Vk::ReprojectPresent(VkQueue queue, const VkPresentInfo
      if (auto result = vkQueueSubmit(queue, 1, &submitInfo, _fence[commandIndex]); result != VK_SUCCESS)
      {
          LOG_ERROR("vkQueueSubmit error: {}", magic_enum::enum_name(result));
 +        if (openReflexApplied)
 +            _openReflexVk->discardSlot(commandIndex);
 +        RecoverUnsignaledFence(commandIndex);
++        RecordOpenReflexVkStatus(false, "submitFailed");
          return VK_NULL_HANDLE;
      }
  
@@ -494,10 +798,11 @@ index c0afe9d..219df74 100644
  
 -    _reprojectionActive = !_reproject->IsBypassed();
 +    _reprojectionActive = openReflexApplied || !_reproject->IsBypassed();
++    RecordOpenReflexVkStatus(openReflexApplied, openReflexReason);
  
      return _reprojectedSemaphores[imageIndex];
  }
-@@ -291,6 +451,9 @@ void Reprojection_Vk::ReleaseSwapchainResources()
+@@ -291,6 +576,9 @@ void Reprojection_Vk::ReleaseSwapchainResources()
      // The semaphores might still be waited on by a present
      vkDeviceWaitIdle(_device);
  
@@ -507,21 +812,26 @@ index c0afe9d..219df74 100644
      for (auto semaphore : _reprojectedSemaphores)
      {
          if (semaphore != VK_NULL_HANDLE)
-@@ -331,6 +494,9 @@ void Reprojection_Vk::DestroyFGContext()
+@@ -331,6 +619,14 @@ void Reprojection_Vk::DestroyFGContext()
  
      WaitForCommandBuffers();
  
 +    _openReflexVk.reset();
 +    _openReflexVkLoadAttempted = false;
++    _openReflexVkLastApplied = false;
++    _openReflexVkLoggedOnce = false;
++    _openReflexVkFrames = 0;
++    _openReflexVkApplied = 0;
++    _openReflexVkFallbacks.clear();
 +
      // Stops the raw input hooks too
      _reproject.reset();
  }
 diff --git a/OptiScaler/framegen/reprojection/Reprojection_Vk.h b/OptiScaler/framegen/reprojection/Reprojection_Vk.h
-index 51c16f8..36b4071 100644
+index 51c16f8..5cd84f8 100644
 --- a/OptiScaler/framegen/reprojection/Reprojection_Vk.h
 +++ b/OptiScaler/framegen/reprojection/Reprojection_Vk.h
-@@ -3,12 +3,20 @@
+@@ -3,12 +3,27 @@
  #include "SysUtils.h"
  #include <framegen/IFGFeature_Vk.h>
  #include <shaders/reproject/Reproject_Vk.h>
@@ -534,10 +844,17 @@ index 51c16f8..36b4071 100644
      std::unique_ptr<Reproject_Vk> _reproject;
 +    std::unique_ptr<open_reflex::optiscaler::vk::PresentBridgeVk> _openReflexVk;
 +    bool _openReflexVkLoadAttempted = false;
++    bool _openReflexVkLastApplied = false;
++    bool _openReflexVkLoggedOnce = false;
++    uint64_t _openReflexVkFrames = 0;
++    uint64_t _openReflexVkApplied = 0;
++    std::unordered_map<std::string_view, uint64_t> _openReflexVkFallbacks;
 +
 +    void TryLoadOpenReflexVk();
++    void RecordOpenReflexVkStatus(bool applied, const char* reason);
 +    bool TryOpenReflexVk(VkCommandBuffer cmdBuffer, uint32_t commandIndex, const ReprojectionParams& params,
-+                         const VkFGResource& presented, const VkFGResource& hudless, const VkFGResource& depth);
++                         const VkFGResource& presented, const VkFGResource& hudless, const VkFGResource& depth,
++                         const char*& failReason);
 +    void RecoverUnsignaledFence(uint32_t commandIndex);
  
      std::vector<VkImage> _swapchainImages;

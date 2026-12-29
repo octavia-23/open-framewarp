@@ -37,15 +37,15 @@ uint2 loadSrcPx(int2 px, uint planeOffset)
 float3 compositePx(int2 dstPx, uint2 srcPx, bool warped)
 {
     float3 hudlessSrc = warped
-        ? t_Hudless.Load(int3(srcPx, 0)).rgb
-        : t_Hudless.Load(int3(dstPx, 0)).rgb;
-    float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(dstPx, 0)) : float4(0.0, 0.0, 0.0, 0.0);
+        ? t_Hudless.Load(int3(atlasPixel(srcPx, hudlessRect), 0)).rgb
+        : t_Hudless.Load(int3(atlasPixel(dstPx, hudlessRect), 0)).rgb;
+    float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(atlasPixel(dstPx, uiRect), 0)) : float4(0.0, 0.0, 0.0, 0.0);
     if (compositeMode == 1u) {
-        float3 bb = t_Backbuffer.Load(int3(dstPx, 0)).rgb;
+        float3 bb = t_Backbuffer.Load(int3(atlasPixel(dstPx, backbufferRect), 0)).rgb;
         if (!warped) {
             return bb;
         }
-        float3 hudlessDst = t_Hudless.Load(int3(dstPx, 0)).rgb;
+        float3 hudlessDst = t_Hudless.Load(int3(atlasPixel(dstPx, hudlessRect), 0)).rgb;
         return clampBackbufferDelta(bb + (hudlessSrc - hudlessDst) * (1.0 - ui.a));
     }
     float3 uiRgb = ((flags & FLAG_PREMUL_UI_ALPHA) != 0u) ? ui.rgb : (ui.rgb * ui.a);
@@ -152,15 +152,15 @@ float3 inpaintHole(int2 dstPx, uint planeOffset)
             if (i < nHits && hitD[i] <= maxBgD) {
                 uint2 srcPx = unpackScatterCoord(b_Scatter32[hitIdx[i]]);
                 if (hitD[i] == minD) backgroundSrc = srcPx;
-                sumColor += t_Hudless.Load(int3(srcPx, 0)).rgb * hitW[i];
+                sumColor += t_Hudless.Load(int3(atlasPixel(srcPx, hudlessRect), 0)).rgb * hitW[i];
                 sumWeight += hitW[i];
             }
         }
         float3 base = resolveTemporalHole(dstPx, backgroundSrc, minD, sumColor / sumWeight);
-        float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(dstPx, 0)) : float4(0.0, 0.0, 0.0, 0.0);
+        float4 ui = ((flags & FLAG_HAS_UI) != 0u) ? t_UI.Load(int3(atlasPixel(dstPx, uiRect), 0)) : float4(0.0, 0.0, 0.0, 0.0);
         if (compositeMode == 1u) {
-            float3 bb = t_Backbuffer.Load(int3(dstPx, 0)).rgb;
-            float3 hudlessDst = t_Hudless.Load(int3(dstPx, 0)).rgb;
+            float3 bb = t_Backbuffer.Load(int3(atlasPixel(dstPx, backbufferRect), 0)).rgb;
+            float3 hudlessDst = t_Hudless.Load(int3(atlasPixel(dstPx, hudlessRect), 0)).rgb;
             return clampBackbufferDelta(bb + (base - hudlessDst) * (1.0 - ui.a));
         }
         float3 uiRgb = ((flags & FLAG_PREMUL_UI_ALPHA) != 0u) ? ui.rgb : (ui.rgb * ui.a);
@@ -179,7 +179,7 @@ void main(uint3 tid : SV_DispatchThreadID)
 
     int2 dstPx = int2(tid.xy);
     if (isNoWarp(dstPx)) {
-        rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
+        rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositePx(dstPx, uint2(dstPx), false));
         return;
     }
 
@@ -189,12 +189,12 @@ void main(uint3 tid : SV_DispatchThreadID)
         float3 color = (holeFillMode == 2u)
             ? inpaintHole(dstPx, planeOffset)
             : compositePx(dstPx, uint2(dstPx), false);
-        rw_Output[dstPx] = storeColor(color);
+        rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(color);
         return;
     }
 
     if ((key & 1u) != 0u) {
-        rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
+        rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositePx(dstPx, uint2(dstPx), false));
         return;
     }
 
@@ -204,11 +204,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         float r = float((h0 >> 4u) & 0xFFFFu) * (1.0 / 65535.0) * ditherRadiusPx;
         int2 off = int2(round(dir * r));
         if (loadDepthKey(dstPx + off) == 0u || loadDepthKey(dstPx - off) == 0u) {
-            rw_Output[dstPx] = storeColor(compositePx(dstPx, uint2(dstPx), false));
+            rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositePx(dstPx, uint2(dstPx), false));
             return;
         }
     }
 
     uint2 srcPx = loadSrcPx(dstPx, planeOffset);
-    rw_Output[dstPx] = storeColor(compositePx(dstPx, srcPx, true));
+    rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositePx(dstPx, srcPx, true));
 }

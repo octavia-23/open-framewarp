@@ -20,12 +20,55 @@ constexpr size_t kMaxEvents = 48;
 
 void DelayEstimator::reset()
 {
+    lastCapture_ = period_ = wake_ = candidate_ = 0;
+    stable_ = rejected_ = cadenceChanges_ = 0;
     hasPrev_ = false;
     prevTime_ = 0.0;
     prevLuma_.fill(0.0f);
     events_.clear();
     current_ = {};
     framesSinceSolve_ = 0;
+    smoothedSensRatio_ = 1.0;
+    hasSensRatio_ = false;
+}
+
+bool DelayEstimator::wantsProbe(double t)
+{
+    if (!std::isfinite(t) || t <= 0 || t == lastCapture_) return false;
+    const double dt = t - lastCapture_;
+    if (lastCapture_ && (dt < 0 || dt > 0.25)) reset();
+    if (lastCapture_) {
+        if (!period_) period_ = dt;
+        if (std::abs(dt - period_) > 0.35 * period_) {
+            if (++cadenceChanges_ >= 4) reset();
+        } else {
+            cadenceChanges_ = 0;
+            period_ += 0.125 * (dt - period_);
+        }
+    }
+    lastCapture_ = t;
+    if (current_.locked && t - current_.lastReliableSec > 3.0) reset();
+    if (current_.sleeping && t >= wake_) {
+        current_.sleeping = false;
+        hasPrev_ = false;
+        events_.clear();
+        current_.motionEvents = 0;
+        stable_ = 0;
+    }
+    return !current_.sleeping;
+}
+
+bool DelayEstimator::distinctPeak(const double* scores, int count, int best)
+{
+    // 2 ms bins. Reject broad plateaus and aliases even at perfect correlation.
+    if (scores[best] < 0.65) return false;
+    for (int i = 0; i < count; ++i) {
+        const int distance = std::abs(i - best);
+        const double margin = scores[best] - scores[i];
+        if ((distance >= 12 && margin < 0.018) || (distance == 5 && margin < 0.0015))
+            return false;
+    }
+    return true;
 }
 
 bool DelayEstimator::estimateGlobalShift(const float prev[kGridPixels],
@@ -138,12 +181,138 @@ bool DelayEstimator::estimateGlobalShift(const float prev[kGridPixels],
     return true;
 }
 
+bool DelayEstimator::estimateGlobalRotation(const float prev[kGridPixels],
+                                            const float curr[kGridPixels],
+                                            double fovYDeg,
+                                            double aspect,
+                                            double& outYawRad,
+                                            double& outPitchRad)
+{
+    double u0 = 0.0, v0 = 0.0;
+    if (!estimateGlobalShift(prev, curr, u0, v0)) {
+        outYawRad = 0.0;
+        outPitchRad = 0.0;
+        return false;
+    }
+
+    const double vfov = std::clamp(fovYDeg, 20.0, 140.0) * kDegToRad;
+    const double tanY = std::tan(vfov * 0.5);
+    const double tanX = tanY * std::max(0.5, aspect);
+
+    // Compute L1-gradient-weighted mean pinhole Jacobian over the sampled interior so the initial
+    // angular seed from the translation SAD shift is already close to unbiased even at wide FOV.
+    constexpr int kX0 = 10;
+    constexpr int kX1 = static_cast<int>(kGridW) - 10;
+    constexpr int kY0 = 6;
+    constexpr int kY1 = static_cast<int>(kGridH) - 6;
+    double numX = 0.0, denX = 0.0, numY = 0.0, denY = 0.0;
+    for (int y = kY0; y < kY1; y += 2) {
+        const double ny = (static_cast<double>(y) + 0.5) / static_cast<double>(kGridH) * 2.0 - 1.0;
+        const double wy = 1.0 + (ny * tanY) * (ny * tanY);
+        for (int x = kX0; x < kX1; x += 2) {
+            if (x >= 28 && x < 36 && y >= 14 && y < 22) continue;
+            const double nx = (static_cast<double>(x) + 0.5) / static_cast<double>(kGridW) * 2.0 - 1.0;
+            const double wx = 1.0 + (nx * tanX) * (nx * tanX);
+            const size_t i = static_cast<size_t>(y) * kGridW + static_cast<size_t>(x);
+            const double gx = std::fabs(static_cast<double>(prev[i + 1]) - static_cast<double>(prev[i - 1]));
+            const double gy = std::fabs(static_cast<double>(prev[i + kGridW]) - static_cast<double>(prev[i - kGridW]));
+            numX += gx * wx;
+            denX += gx;
+            numY += gy * wy;
+            denY += gy;
+        }
+    }
+    const double jacX = (denX > 1e-6) ? (numX / denX) : 1.0;
+    const double jacY = (denY > 1e-6) ? (numY / denY) : 1.0;
+    double bestYaw = -(u0 / static_cast<double>(kGridW)) * 2.0 * tanX / jacX;
+    double bestPitch = (v0 / static_cast<double>(kGridH)) * 2.0 * tanY / jacY;
+
+    auto sampleBilinear = [&](double fx, double fy, double& outVal) -> bool {
+        if (fx < 0.0 || fy < 0.0 || fx > static_cast<double>(kGridW - 1) || fy > static_cast<double>(kGridH - 1)) {
+            return false;
+        }
+        const int x0 = static_cast<int>(fx);
+        const int y0 = static_cast<int>(fy);
+        const int x1 = std::min(x0 + 1, static_cast<int>(kGridW - 1));
+        const int y1 = std::min(y0 + 1, static_cast<int>(kGridH - 1));
+        const double dx = fx - static_cast<double>(x0);
+        const double dy = fy - static_cast<double>(y0);
+        const double p00 = prev[static_cast<size_t>(y0) * kGridW + static_cast<size_t>(x0)];
+        const double p10 = prev[static_cast<size_t>(y0) * kGridW + static_cast<size_t>(x1)];
+        const double p01 = prev[static_cast<size_t>(y1) * kGridW + static_cast<size_t>(x0)];
+        const double p11 = prev[static_cast<size_t>(y1) * kGridW + static_cast<size_t>(x1)];
+        outVal = (p00 * (1.0 - dx) + p10 * dx) * (1.0 - dy) +
+                 (p01 * (1.0 - dx) + p11 * dx) * dy;
+        return true;
+    };
+
+    // Exact 3D pinhole reprojection SAD using the same rotation convention as buildRotationMatrix / rot_warp.hlsl:
+    // r_prev = r_curr * R_targetToRendered(dYaw, dPitch).
+    auto sadAtRot = [&](double dyaw, double dpitch) -> double {
+        const RotMatrix3x3 m = buildRotationMatrix(dyaw, dpitch);
+        double sum = 0.0;
+        int cnt = 0;
+        for (int y = kY0; y < kY1; ++y) {
+            const double ry = -((static_cast<double>(y) + 0.5) / static_cast<double>(kGridH) * 2.0 - 1.0) * tanY;
+            for (int x = kX0; x < kX1; ++x) {
+                if (x >= 28 && x < 36 && y >= 14 && y < 22) continue;
+                const double rx = ((static_cast<double>(x) + 0.5) / static_cast<double>(kGridW) * 2.0 - 1.0) * tanX;
+                const double px = rx * m.row0[0] + ry * m.row1[0] + m.row2[0];
+                const double py = rx * m.row0[1] + ry * m.row1[1] + m.row2[1];
+                const double pz = rx * m.row0[2] + ry * m.row1[2] + m.row2[2];
+                if (pz <= 1e-4) continue;
+                const double nx = (px / pz) / tanX;
+                const double ny = -(py / pz) / tanY;
+                const double fx = (nx + 1.0) * 0.5 * static_cast<double>(kGridW) - 0.5;
+                const double fy = (ny + 1.0) * 0.5 * static_cast<double>(kGridH) - 0.5;
+                double val = 0.0;
+                if (sampleBilinear(fx, fy, val)) {
+                    sum += std::fabs(static_cast<double>(curr[static_cast<size_t>(y) * kGridW + static_cast<size_t>(x)]) - val);
+                    ++cnt;
+                }
+            }
+        }
+        return (cnt >= 64) ? (sum / static_cast<double>(cnt)) : 1e9;
+    };
+
+    double bestSad = sadAtRot(bestYaw, bestPitch);
+    constexpr double kSteps[] = {0.04, 0.015, 0.005, 0.0015};
+    for (double step : kSteps) {
+        const double cy0 = bestYaw;
+        const double cp0 = bestPitch;
+        for (int ip = -1; ip <= 1; ++ip) {
+            for (int iy = -1; iy <= 1; ++iy) {
+                if (ip == 0 && iy == 0) continue;
+                const double candY = cy0 + static_cast<double>(iy) * step;
+                const double candP = cp0 + static_cast<double>(ip) * step;
+                const double s = sadAtRot(candY, candP);
+                if (s < bestSad) {
+                    bestSad = s;
+                    bestYaw = candY;
+                    bestPitch = candP;
+                }
+            }
+        }
+    }
+
+    if (bestSad > 0.25) {
+        outYawRad = 0.0;
+        outPitchRad = 0.0;
+        return false;
+    }
+    outYawRad = bestYaw;
+    outPitchRad = bestPitch;
+    return true;
+}
+
 DelayEstimate DelayEstimator::update(double captureTimeSec,
                                      const float luma[kGridPixels],
                                      double fovYDeg,
                                      double aspect,
                                      const MouseTracker& mouse)
 {
+    if (!std::isfinite(captureTimeSec) || captureTimeSec <= prevTime_ || current_.sleeping)
+        return current_;
     if (!hasPrev_) {
         std::memcpy(prevLuma_.data(), luma, sizeof(float) * kGridPixels);
         prevTime_ = captureTimeSec;
@@ -158,19 +327,13 @@ DelayEstimate DelayEstimator::update(double captureTimeSec,
         return current_;
     }
 
-    double u = 0.0, v = 0.0;
-    const bool validFlow = estimateGlobalShift(prevLuma_.data(), luma, u, v);
+    double yawImg = 0.0, pitchImg = 0.0;
+    const bool validFlow = estimateGlobalRotation(prevLuma_.data(), luma, fovYDeg, aspect, yawImg, pitchImg);
     std::memcpy(prevLuma_.data(), luma, sizeof(float) * kGridPixels);
     const double tPrev = prevTime_;
     prevTime_ = captureTimeSec;
 
     if (validFlow) {
-        const double vfov = std::clamp(fovYDeg, 20.0, 140.0) * kDegToRad;
-        const double tanY = std::tan(vfov * 0.5);
-        const double tanX = tanY * std::max(0.5, aspect);
-        // Rightward camera yaw shifts image features LEFT (u < 0); upward pitch shifts features DOWN (v > 0).
-        const double yawImg = -std::atan((u / static_cast<double>(kGridW)) * 2.0 * tanX);
-        const double pitchImg = std::atan((v / static_cast<double>(kGridH)) * 2.0 * tanY);
         const double magDeg = std::hypot(yawImg, pitchImg) / kDegToRad;
         if (magDeg >= kMinEventDeg) {
             events_.push_back(MotionEvent{tPrev, captureTimeSec, yawImg, pitchImg});
@@ -180,6 +343,8 @@ DelayEstimate DelayEstimator::update(double captureTimeSec,
         }
     }
 
+    // Re-scoring unchanged motion would renew a stale lock while stationary.
+    if (events_.empty() || events_.back().tCurr != captureTimeSec) return current_;
     current_.motionEvents = static_cast<uint32_t>(events_.size());
     if (events_.size() < 6 || (++framesSinceSolve_ < 2 && current_.locked)) {
         return current_;
@@ -250,13 +415,64 @@ DelayEstimate DelayEstimator::update(double captureTimeSec,
 
     const double conf = std::clamp(bestScore, 0.0, 1.0);
     current_.confidence = conf;
-    if (conf >= 0.65) {
-        if (!current_.locked) {
-            current_.delayMs = bestDelayMs;
-        } else {
-            current_.delayMs = current_.delayMs * 0.75 + bestDelayMs * 0.25;
+    if (!distinctPeak(scores.data(), steps + 1, bestIdx)) {
+        current_.sensValid = false;
+        stable_ = 0;
+        if (++rejected_ >= 6 && current_.locked) reset();
+        return current_;
+    }
+    rejected_ = 0;
+    if (!stable_ || std::abs(bestDelayMs - candidate_) > 6.0) {
+        candidate_ = bestDelayMs;
+        stable_ = 1;
+        current_.sensValid = false;
+        return current_;
+    }
+    candidate_ = 0.5 * (bestDelayMs + candidate_);
+    ++stable_;
+    current_.lastReliableSec = captureTimeSec;
+    if (stable_ >= 6 && events_.size() >= 12 && lastCapture_ > 0 &&
+        std::abs(candidate_ - current_.delayMs) < 3) {
+        current_.sleeping = true;
+        wake_ = lastCapture_ + 1.0;
+    }
+    if (!current_.locked) {
+        current_.delayMs = candidate_;
+    } else {
+        current_.delayMs += std::clamp((candidate_ - current_.delayMs) * 0.25, -5.0, 5.0);
+    }
+    current_.locked = true;
+    current_.sensValid = false;
+
+    // Confidence-gated horizontal yaw sensitivity ratio (avoids FPS +/-90 deg pitch-clamp bias).
+    if (current_.locked && conf >= 0.70) {
+        const double dSec = current_.delayMs * 0.001;
+        double dotYaw = 0.0;
+        double mouseYawNorm = 0.0;
+        double imgYawNorm = 0.0;
+        uint32_t yawEvents = 0;
+        for (auto it = firstEvent; it != events_.end(); ++it) {
+            const auto& ev = *it;
+            if (std::fabs(ev.yawImgRad) < 0.20 * kDegToRad) continue;
+            const AngleDelta md = mouseHistory_.queryDeltaBetween(ev.tPrev - dSec, ev.tCurr - dSec);
+            dotYaw += md.yawRad * ev.yawImgRad;
+            mouseYawNorm += md.yawRad * md.yawRad;
+            imgYawNorm += ev.yawImgRad * ev.yawImgRad;
+            ++yawEvents;
         }
-        current_.locked = true;
+        if (yawEvents >= 8 && mouseYawNorm > 1e-5 && imgYawNorm > 1e-5) {
+            const double yawCorr = dotYaw / std::sqrt(mouseYawNorm * imgYawNorm);
+            const double ratio = dotYaw / mouseYawNorm;
+            const double cfgSens = mouse.degPerCount();
+            if (yawCorr >= 0.80 && std::isfinite(ratio) && ratio >= 0.1 && ratio <= 10.0 &&
+                std::isfinite(cfgSens) && cfgSens > 0.0) {
+                smoothedSensRatio_ = hasSensRatio_ ? (smoothedSensRatio_ * 0.8 + ratio * 0.2) : ratio;
+                hasSensRatio_ = true;
+                current_.sensRatio = smoothedSensRatio_;
+                current_.suggestedDegPerCount = std::clamp(cfgSens * smoothedSensRatio_, 0.0001, 10.0);
+                current_.sensValid = true;
+            }
+        }
     }
     return current_;
 }

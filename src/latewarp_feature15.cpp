@@ -208,7 +208,7 @@ ORFX_F15_API int32_t OpenReflex_Feature15_QueryCaps(ID3D12Device* device,
     caps.supportedOutputFormats = fmts;
     caps.supportedSrgbOutputFormats = srgbFmts;
 
-    caps.supportsSubrectCrop = 0u;
+    caps.supportsSubrectCrop = 1u;
     caps.supportsJitterOffset = 1u;
     caps.supportsSkipPrefillFlag = 1u;
     caps.supported = (caps.supportsScatter32Fallback != 0u &&

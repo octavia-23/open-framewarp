@@ -100,6 +100,7 @@ struct WgcCapture::Impl {
     bool previousPublished = false;
     bool zeroInterval = false;
     winrt_dx::DirectXPixelFormat pixelFormat = winrt_dx::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    std::atomic<uint64_t> supersededFrames{0};
     std::atomic<uint64_t> staticFrames{0};
     winrt::Windows::Graphics::SizeInt32 poolSize{};
     std::atomic<uint64_t> capturedFrames{0};
@@ -151,6 +152,17 @@ struct WgcCapture::Impl {
         winrt_wgc::Direct3D11CaptureFrame frame{nullptr};
         try {
             frame = sender.TryGetNextFrame();
+            // Two slots. Drain at most one more while retaining the first so a
+            // busy producer cannot starve rendering. Dirty regions on the
+            // newer frame are relative to the dropped frame, not our copy.
+            if (frame) {
+                if (auto newer = sender.TryGetNextFrame()) {
+                    previousPublished = false;
+                    frame.Close();
+                    frame = std::move(newer);
+                    ++supersededFrames;
+                }
+            }
         } catch (...) {
             return;
         }
@@ -426,9 +438,12 @@ bool WgcCapture::acquireLatestFrame(ID3D12CommandQueue* queue, ID3D12Resource** 
 
 bool WgcCapture::releaseFrame(ID3D12CommandQueue* queue, bool submitted)
 {
+    if (!impl_) return false;
     std::lock_guard lock(impl_->mu);
     auto* slot = impl_->acquired;
+    if (!slot) return false;
     if (submitted) {
+        if (!queue) return false;
         const uint64_t value = impl_->consumerValue + 1;
         if (FAILED(queue->Signal(impl_->consumerFence.Get(), value))) {
             impl_->failed = true;
@@ -458,6 +473,7 @@ uint64_t WgcCapture::capturedFrames() const { return impl_ ? impl_->capturedFram
 double WgcCapture::lastFrameTimeSec() const { return impl_ ? impl_->lastFrameTimeSec.load(std::memory_order_relaxed) : 0.0; }
 
 bool WgcCapture::zeroInterval() const { return impl_ && impl_->zeroInterval; }
+uint64_t WgcCapture::supersededFrames() const { return impl_ ? impl_->supersededFrames.load() : 0; }
 uint64_t WgcCapture::staticFrames() const { return impl_ ? impl_->staticFrames.load() : 0; }
 
 } // namespace rot_overlay

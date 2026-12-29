@@ -275,7 +275,7 @@ struct GpuTexUpload {
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     ComPtr<IDXGIFactory6> factory;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -286,7 +286,9 @@ int main()
     ComPtr<IDXGIAdapter1> adapter;
     ComPtr<ID3D12Device> device;
     DXGI_ADAPTER_DESC1 ad{};
-    for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
+    const auto preference = argc > 1 && std::string(argv[1]) == "igpu"
+        ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+    for (UINT i = 0; factory->EnumAdapterByGpuPreference(i, preference, IID_PPV_ARGS(&adapter)) != DXGI_ERROR_NOT_FOUND; ++i) {
         adapter->GetDesc1(&ad);
         if (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
             adapter.Reset();
@@ -484,7 +486,7 @@ int main()
         CHECK(caps.supportsScatter32Fallback == 1u);
         CHECK(caps.supportsScatter64 == ((caps.highestShaderModel >= 0x66u && caps.int64ShaderOps != 0u) ? 1u : 0u));
         CHECK((caps.supportedOutputFormats & ORFX_F15_FMT_RGBA16F) != 0u);
-        CHECK(caps.supportsSubrectCrop == 0u);
+        CHECK(caps.supportsSubrectCrop == 1u);
         CHECK(caps.supportsJitterOffset == 1u);
         CHECK(caps.supportsSkipPrefillFlag == 1u);
         std::cout << "Caps: SM=0x" << std::hex << caps.highestShaderModel << std::dec
@@ -649,7 +651,7 @@ int main()
     }
 
     // -------------------------------------------------------------------------
-    // 4. Subrect bounds, negative/OOB/cropped rejection, and struct/matrix guards
+    // 4. Atlas addressing, bounds and struct/matrix guards
     // -------------------------------------------------------------------------
     {
         CHECK(SUCCEEDED(alloc->Reset()));
@@ -690,15 +692,16 @@ int main()
         CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_INVALID_SUBRECT);
         ed.backbufferSubrect = {};
 
-        // Valid cropped subrect unsupported by current Dx12FrameWarp shaders
+        // Valid cropped subrect.
         ed.hudlessSubrect = {0, 0, kWidth - 16, kHeight - 16};
-        CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_UNSUPPORTED_SUBRECT);
-        CHECK(contains(OpenReflex_Feature15_GetLastError(handle), "Dx12FrameWarp"));
+        CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_OK);
+        OpenReflex_Feature15_Discard(handle, &tok);
 
-        // Valid non-zero origin inside oversized texture unsupported by current Dx12FrameWarp shaders
+        // Non-zero origin in an oversized texture.
         ed.hudless = texBigHudless.tex.Get();
         ed.hudlessSubrect = {16, 16, kWidth, kHeight};
-        CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_UNSUPPORTED_SUBRECT);
+        CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_OK);
+        OpenReflex_Feature15_Discard(handle, &tok);
         ed.hudless = texHudless.tex.Get();
         ed.hudlessSubrect = {0, 0, kWidth, kHeight}; // exact full extent -> accepted
 
@@ -724,6 +727,43 @@ int main()
     }
 
     // -------------------------------------------------------------------------
+    // Independent color and depth origins must produce the same scatter as full textures.
+    {
+        constexpr unsigned stride = kWidth + 32;
+        auto bigDepth = makeUploadTex(stride, kHeight + 32, DXGI_FORMAT_R32_FLOAT, 4);
+        std::vector<uint16_t> color(stride * (kHeight + 32) * 4, floatToHalf(10.f));
+        std::vector<float> depth(stride * (kHeight + 32), 1.f);
+        for (unsigned y = 0; y < kHeight; ++y) {
+            std::copy_n(hudlessARev.data() + y * kWidth * 4, kWidth * 4, color.data() + ((y + 11) * stride + 17) * 4);
+            std::copy_n(depthARev.data() + y * kWidth, kWidth, depth.data() + (y + 5) * stride + 3);
+        }
+        uploadTexture(texBigHudless, color.data());
+        uploadTexture(bigDepth, depth.data());
+        auto ed = makeBaseEval();
+        ed.hudless = texBigHudless.tex.Get();
+        ed.depth = bigDepth.tex.Get();
+        ed.hudlessSubrect = {17, 11, kWidth, kHeight};
+        ed.depthSubrect = {3, 5, kWidth, kHeight};
+        OpenReflexLatewarpToken tok{};
+        std::vector<uint16_t> atlas, cropped;
+        runSingleEval(ed, &tok, atlas);
+        CHECK(atlas == cpuOut);
+        // A smaller output writes only the requested region and remaps color locally.
+        ed.isRenderedFrame = 1;
+        ed.outputSubrect = {9, 13, kWidth / 2, kHeight / 2};
+        ed.hudlessSubrect = {24, 16, kWidth / 2, kHeight / 2};
+        runSingleEval(ed, &tok, cropped);
+        size_t errors = 0;
+        for (unsigned y = 0; y < kHeight; ++y) for (unsigned x = 0; x < kWidth; ++x) {
+            const unsigned at = (y * kWidth + x) * 4;
+            const bool inside = x >= 9 && x < 9 + kWidth/2 && y >= 13 && y < 13 + kHeight/2;
+            const auto* expected = inside ? hudlessARev.data() + ((y - 8) * kWidth + x - 2) * 4 : atlas.data() + at;
+            if (!std::equal(expected, expected + 4, cropped.data() + at)) ++errors;
+        }
+        std::cout << "Atlas output mismatches=" << errors << std::endl;
+        CHECK(errors == 0);
+    }
+
     // 5. depthInverted=0/1, isRenderedFrame=0/1, evalFlags, jitterX/Y
     // -------------------------------------------------------------------------
     {
@@ -823,7 +863,7 @@ int main()
         CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_UNSUPPORTED_OPTION);
         CHECK(contains(OpenReflex_Feature15_GetLastError(handle), "evalFlags"));
 
-        // Non-finite jitter rejected (-1); non-zero jitter + GPU matrixBuffer rejected (-9)
+        // Non-finite jitter rejected (-1).
         ed = makeBaseEval();
         ed.jitterX = std::numeric_limits<float>::quiet_NaN();
         CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_INVALID_ARG);
@@ -834,15 +874,20 @@ int main()
         CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_INVALID_ARG);
 
         ed.jitterX = kJitterX;
-        ed.jitterY = 0.0f;
+        ed.jitterY = kJitterY;
         ed.targetWorldToView = nullptr;
         ed.targetViewToClip = nullptr;
         ed.renderedWorldToView = nullptr;
         ed.renderedViewToClip = nullptr;
         ed.matrixBuffer = matrixBuf.Get();
-        CHECK(OpenReflex_Feature15_EvaluateFenced(handle, cmd.Get(), &ed, &tok) == ORFX_F15_ERR_UNSUPPORTED_OPTION);
-        CHECK(contains(OpenReflex_Feature15_GetLastError(handle), "matrixBuffer"));
         CHECK(SUCCEEDED(cmd->Close()));
+        WarpMatrixBuffer jittered{};
+        CHECK(buildWarpMatrices(camBRev, {camARev.worldToView, jitteredRenderedProj}, jittered));
+        writeMatrixBuffer(matrixBuf.Get(), WarpMatrixBuffer{});
+        runSingleEval(ed, &tok, gpuOut, &jittered);
+        const auto gpuMae = computeMae(kWidth, gpuOut, cpuOut, 0, kWidth, 0, kHeight);
+        std::cout << "Feature15 GPU jitter MAE=" << gpuMae << std::endl;
+        CHECK(gpuMae < 0.15);
     }
 
     // -------------------------------------------------------------------------
@@ -886,12 +931,14 @@ int main()
             readbackRgba16f(outTex.Get(), kWidth, kHeight, outRowPitch, outImg);
         };
 
-        auto runEx = [&](const OpenReflexLatewarpEvalDescEx& ex, std::vector<uint16_t>& outImg) {
+        auto runEx = [&](const OpenReflexLatewarpEvalDescEx& ex, std::vector<uint16_t>& outImg,
+                         const WarpMatrixBuffer* late = nullptr) {
             OpenReflexLatewarpToken tok{};
             CHECK(SUCCEEDED(alloc->Reset()));
             CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
             CHECK(OpenReflex_Latewarp_EvaluateFencedEx(prov, cmd.Get(), &ex, &tok) == 0);
             CHECK(SUCCEEDED(cmd->Close()));
+            if (late) writeMatrixBuffer(matrixBuf.Get(), *late);
             ID3D12CommandList* lists[] = {cmd.Get()};
             queue->ExecuteCommandLists(1, lists);
             waitGpu();
@@ -926,6 +973,16 @@ int main()
         std::cout << "EvaluateFencedEx dual-jitter vs v2 ref MAE=" << bothJitterMae << std::endl;
         CHECK(bothJitterMae < 0.05);
 
+        WarpMatrixBuffer both{};
+        CHECK(buildWarpMatrices({camBRev.worldToView, tJProj}, {camARev.worldToView, rJProj}, both));
+        auto gpuEx = ex;
+        gpuEx.base.matrixBuffer = matrixBuf.Get();
+        writeMatrixBuffer(matrixBuf.Get(), WarpMatrixBuffer{});
+        runEx(gpuEx, gpuOut, &both);
+        const auto gpuDualMae = computeMae(kWidth, v2Out, gpuOut, 0, kWidth, 0, kHeight);
+        std::cout << "GPU dual-jitter MAE=" << gpuDualMae << std::endl;
+        CHECK(gpuDualMae < 0.15);
+
         // StructSize/version guard & subrect error codes directly on EvaluateFencedEx.
         CHECK(SUCCEEDED(alloc->Reset()));
         CHECK(SUCCEEDED(cmd->Reset(alloc.Get(), nullptr)));
@@ -941,7 +998,8 @@ int main()
         badEx.hudlessSubrect = {-1, 0, kWidth, kHeight};
         CHECK(OpenReflex_Latewarp_EvaluateFencedEx(prov, cmd.Get(), &badEx, &tok) == -7);
         badEx.hudlessSubrect = {0, 0, kWidth - 8, kHeight - 8};
-        CHECK(OpenReflex_Latewarp_EvaluateFencedEx(prov, cmd.Get(), &badEx, &tok) == -8);
+        CHECK(OpenReflex_Latewarp_EvaluateFencedEx(prov, cmd.Get(), &badEx, &tok) == 0);
+        OpenReflex_Latewarp_Discard(prov, &tok);
         CHECK(SUCCEEDED(cmd->Close()));
 
         OpenReflex_Latewarp_Destroy(prov);
@@ -989,6 +1047,27 @@ int main()
         ed.hdrOutput = 1u;
         runSingleEval(ed, &tok, hdrOut);
 
+        // A shifted atlas must preserve both the UI alpha and backbuffer delta.
+        auto shifted = ed;
+        constexpr unsigned stride = kWidth + 32;
+        auto bigUi = makeUploadTex(stride, kHeight + 32, DXGI_FORMAT_R16G16B16A16_FLOAT, 8);
+        std::vector<uint16_t> padded(stride * (kHeight + 32) * 4, floatToHalf(1.f));
+        for (unsigned y = 0; y < kHeight; ++y) {
+            std::copy_n(ui.data() + y * kWidth * 4, kWidth * 4, padded.data() + ((y + 23) * stride + 7) * 4);
+        }
+        uploadTexture(bigUi, padded.data());
+        for (unsigned y = 0; y < kHeight; ++y) {
+            std::copy_n(bb.data() + y * kWidth * 4, kWidth * 4, padded.data() + ((y + 3) * stride + 31) * 4);
+        }
+        uploadTexture(texBigHudless, padded.data());
+        shifted.uiColorAlpha = bigUi.tex.Get();
+        shifted.uiColorAlphaSubrect = {7, 23, kWidth, kHeight};
+        shifted.backbuffer = texBigHudless.tex.Get();
+        shifted.backbufferSubrect = {31, 3, kWidth, kHeight};
+        std::vector<uint16_t> shiftedOut;
+        runSingleEval(shifted, &tok, shiftedOut);
+        CHECK(shiftedOut == hdrOut);
+
         ed.hdrOutput = 0u;
         runSingleEval(ed, &tok, sdrOut);
 
@@ -1034,6 +1113,19 @@ int main()
         OpenReflexFeature15EvalDesc ed = makeBaseEval();
         ed.noWarpMask = texMask.tex.Get();
         runSingleEval(ed, &tok, maskedOut);
+
+        constexpr unsigned stride = kWidth + 32;
+        auto bigMask = makeUploadTex(stride, kHeight + 32, DXGI_FORMAT_R32_FLOAT, 4);
+        std::vector<float> padded(stride * (kHeight + 32), 1.f);
+        for (unsigned y = 0; y < kHeight; ++y) {
+            std::copy_n(mask.data() + y * kWidth, kWidth, padded.data() + (y + 19) * stride + 13);
+        }
+        uploadTexture(bigMask, padded.data());
+        ed.noWarpMask = bigMask.tex.Get();
+        ed.noWarpMaskSubrect = {13, 19, kWidth, kHeight};
+        std::vector<uint16_t> shiftedOut;
+        runSingleEval(ed, &tok, shiftedOut);
+        CHECK(shiftedOut == maskedOut);
 
         const double lockedMae = computeMae(kWidth, maskedOut, hudlessARev, 208, 272, 88, 132);
         const double freeMae = computeMae(kWidth, maskedOut, hudlessARev, 24, 140, 24, 100);

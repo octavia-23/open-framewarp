@@ -23,6 +23,32 @@ inline AngleDelta limitControlRotation(AngleDelta delta, float tanHalfVerticalFo
     return {delta.yawRad * scale, delta.pitchRad * scale};
 }
 
+// Limit the projected footprint, including diagonal turns. Budget is the
+// permitted UV overhang at each edge. Keep full gain below the soft knee.
+inline AngleDelta limitExposure(AngleDelta d, double tx, double ty, double zoom, double budget)
+{
+    if (budget <= 0 || std::hypot(d.yawRad,d.pitchRad) < 1e-7) return d;
+    auto fits = [&](double gain) {
+        const auto m = buildRotationMatrix(d.yawRad*gain,d.pitchRad*gain);
+        for (double x : {-tx/zoom,tx/zoom}) for (double y : {-ty/zoom,ty/zoom}) {
+            auto row = [&](int i) { return x*m.row0[i]+y*m.row1[i]+m.row2[i]; };
+            const double z = row(2)*(1+2*budget);
+            if (z <= 0 || std::abs(row(0)) > tx*z || std::abs(row(1)) > ty*z) return false;
+        }
+        return true;
+    };
+    if (fits(1.25)) return d;
+    double lo = 0, hi = 1.25;
+    for (int i=0; i<16; ++i) {
+        const double mid = (lo+hi)*0.5;
+        if (fits(mid)) lo=mid;
+        else hi=mid;
+    }
+    if (!lo) return {};
+    const double gain = lo*(0.8+0.2*std::tanh((1.0/lo-0.8)*5));
+    return {d.yawRad*gain,d.pitchRad*gain};
+}
+
 inline AngleDelta fitRotationToFrame(AngleDelta delta, float tanX, float tanY,
                                       uint32_t width, uint32_t height)
 {

@@ -352,6 +352,14 @@ if(OPEN_REFLEX_BUILD_TESTS)
         endif()
         add_test(NAME bench_dx12_pacer COMMAND bench_dx12_pacer)
         set_tests_properties(bench_dx12_pacer PROPERTIES SKIP_RETURN_CODE 77)
+
+        add_executable(bench_dxgi_step tests/bench_dxgi_step.cpp)
+        target_link_libraries(bench_dxgi_step PRIVATE d3d11 dxgi user32 dwmapi)
+        if(MSVC)
+            target_compile_options(bench_dxgi_step PRIVATE /W4 /permissive-)
+        endif()
+        add_test(NAME bench_dxgi_step COMMAND bench_dxgi_step)
+        set_tests_properties(bench_dxgi_step PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     if(WIN32 AND TARGET open_latewarp_provider)
@@ -414,7 +422,7 @@ if(WIN32 AND OPEN_REFLEX_DXC AND (OPEN_REFLEX_BUILD_OVERLAY OR OPEN_REFLEX_BUILD
     )
     add_custom_command(
         OUTPUT "${ROT_PS_DXIL}"
-        COMMAND "${OPEN_REFLEX_DXC}" -T ps_6_0 -E psMain -O3 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl" -Fo "${ROT_PS_DXIL}"
+        COMMAND "${OPEN_REFLEX_DXC}" -T ps_6_0 -E psMain -O3 -D RESHADE_ROTATION=1 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl" -Fo "${ROT_PS_DXIL}"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl"
                 "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/static_hud.hlsli"
         COMMENT "Compiling rot_warp_gfx.hlsl (ps_6_0)..."
@@ -470,13 +478,37 @@ if(WIN32 AND OPEN_REFLEX_BUILD_OVERLAY AND OPEN_REFLEX_DXC)
         DEPENDS "${PROBE_DXIL}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
         COMMENT "Embedding luma_probe.dxil..."
     )
-    add_custom_target(open_framewarp_overlay_dxil DEPENDS "${ROT_HDR}" "${PROBE_HDR}")
+    # The ReShade consumer has a fixed three-SRV root signature.
+    set(overlay_ps "${OVERLAY_DXIL_DIR}/overlay_ps.dxil")
+    set(overlay_header "${OVERLAY_DXIL_DIR}/overlay_ps_dxil.h")
+    add_custom_command(OUTPUT "${overlay_header}" "${overlay_ps}"
+        COMMAND "${OPEN_REFLEX_DXC}" -T ps_6_0 -E psMain -O3
+            "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/rot_warp_gfx.hlsl" -Fo "${overlay_ps}"
+        COMMAND "${CMAKE_COMMAND}" "-DINPUT_FILE=${overlay_ps}" "-DOUTPUT_FILE=${overlay_header}"
+            -DSYMBOL_NAME=g_overlay_ps_dxil -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+        DEPENDS apps/rot_overlay/rot_warp_gfx.hlsl apps/rot_overlay/static_hud.hlsli cmake/EmbedBinary.cmake
+        VERBATIM)
+    set(AUX_HEADERS "${overlay_header}")
+    foreach(pass continuity mask seed pull push)
+        set(aux_bin "${OVERLAY_DXIL_DIR}/${pass}.dxil")
+        set(aux_hdr "${OVERLAY_DXIL_DIR}/${pass}_dxil.h")
+        add_custom_command(OUTPUT "${aux_hdr}" "${aux_bin}"
+            COMMAND "${OPEN_REFLEX_DXC}" -T cs_6_0 -E "${pass}CS" -O3
+                "${CMAKE_CURRENT_SOURCE_DIR}/apps/rot_overlay/reconstruction.hlsl" -Fo "${aux_bin}"
+            COMMAND "${CMAKE_COMMAND}" "-DINPUT_FILE=${aux_bin}" "-DOUTPUT_FILE=${aux_hdr}"
+                "-DSYMBOL_NAME=g_${pass}_dxil" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedBinary.cmake"
+            DEPENDS apps/rot_overlay/reconstruction.hlsl cmake/EmbedBinary.cmake
+            VERBATIM)
+        list(APPEND AUX_HEADERS "${aux_hdr}")
+    endforeach()
+    add_custom_target(open_framewarp_overlay_dxil DEPENDS "${ROT_HDR}" "${PROBE_HDR}" ${AUX_HEADERS})
     add_executable(open-framewarp-overlay
         apps/rot_overlay/main.cpp
         apps/rot_overlay/mouse_input.cpp
         apps/rot_overlay/delay_estimator.cpp
         apps/rot_overlay/capture.cpp
         apps/rot_overlay/overlay_dx12.cpp
+        apps/rot_overlay/overlay_aux.cpp
     )
     add_dependencies(open-framewarp-overlay open_framewarp_overlay_dxil open_framewarp_rot_gfx_dxil)
     target_include_directories(open-framewarp-overlay PRIVATE

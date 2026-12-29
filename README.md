@@ -103,7 +103,9 @@ cmake --build build --target open-framewarp-overlay
 .\build\open-framewarp-overlay.exe --window "Game Title" --fov 70 --sens 0.022 --auto-delay
 ```
 
-Hotkeys: `F8` toggle warp · `F9` crosshair lock · `F10` leaky ↔ delay-locked · `F11` auto-delay · `[` / `]` FOV · `-` / `=` decay/delay · `Ctrl+Shift+Q` quit.
+See the [overlay guide](apps/rot_overlay/README.md) for the performance, balanced and quality presets. Use `--preset quality --auto-delay` for capture-relative input, temporal HUD protection and historical edge reconstruction. `--debug-probe` includes GPU pass timings. The default performance preset retains the single-pass warp and uses a 6% projected edge budget. Pass `--edge-budget 0` to disable the soft limit.
+
+Hotkeys: `F7` cycle diagnostic views · `F8` toggle warp · `F9` crosshair lock · `F10` leaky ↔ delay-locked · `F11` auto-delay · `[` / `]` FOV · `-` / `=` decay/delay · `Ctrl+Shift+Q` quit.
 
 Use `--debug-probe` for capture and input age percentiles at CPU Present return. When DXGI reports a matching present ID and a clock sample from the same refresh, the overlay also reports display age separately.
 
@@ -129,7 +131,9 @@ cmake --build build --target open_framewarp_release
 
 The release target packages the add-on and install instructions in `build/open-framewarp-reshade-win64.zip`. Install both `open_framewarp.addon64` and `open_framewarp_input.dll` next to the full add-on build of ReShade in the game directory. The input helper stays loaded until the game exits. The shader is embedded in the add-on. Settings persist in `open_framewarp.ini`. Set `FovY` to the game's vertical field of view.
 
-Hotkeys: `F8` toggle warp · `F9` start and finish 360° sensitivity calibration · `F10` switch between leaky and delay-locked tracking · `[` / `]` adjust vertical FOV · `-` / `=` adjust delay or decay.
+See the [overlay guide](apps/rot_overlay/README.md) for the performance, balanced and quality presets. Use `--preset quality --auto-delay` for capture-relative input, temporal HUD protection and historical edge reconstruction. `--debug-probe` includes GPU pass timings. The default performance preset retains the single-pass warp and uses a 6% projected edge budget. Pass `--edge-budget 0` to disable the soft limit.
+
+Hotkeys: `F7` cycle diagnostic views · `F8` toggle warp · `F9` start and finish 360° sensitivity calibration · `F10` switch between leaky and delay-locked tracking · `[` / `]` adjust vertical FOV · `-` / `=` adjust delay or decay.
 
 ## Reference Notes
 

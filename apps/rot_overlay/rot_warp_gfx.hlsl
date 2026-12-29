@@ -110,6 +110,6 @@ float4 psMain(VsOut inp) : SV_Target0
     if (!inside && (flags & FLAG_CLAMP_BORDER) == 0u) {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
-    return sampleWarped(saturate(srcUv), px);
+    return sampleWarped(srcUv, px);
 #endif
 }

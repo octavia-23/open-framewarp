@@ -25,7 +25,16 @@ constexpr uint32_t kSlotOutputUav    = 8;
 constexpr uint32_t kSlotScatterUav   = 9;
 constexpr uint32_t kSlotScatterClear = 10;
 constexpr uint32_t kDescsPerSlot     = 11;
-constexpr uint32_t kCbStrideBytes    = 256;
+// Keep the shared 256-byte constants intact. DX12-only data follows at c16.
+constexpr uint32_t kCbStrideBytes    = 512;
+constexpr uint32_t kMatrixJitter = 128u;
+constexpr uint32_t kAtlas = 256u;
+struct Dx12ConstantsTail {
+    float jitter[4];
+    Dx12Rect hudless, depth, output, backbuffer, ui, mask;
+};
+static_assert(sizeof(Dx12ConstantsTail) == 112);
+static_assert(sizeof(WarpConstants) + sizeof(Dx12ConstantsTail) <= kCbStrideBytes);
 
 } // namespace
 
@@ -503,6 +512,31 @@ bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan,
         return false;
     }
 
+    Dx12ConstantsTail tail{{res.matrixRenderedJitter.x, res.matrixRenderedJitter.y,
+                            res.matrixTargetJitter.x, res.matrixTargetJitter.y},
+                           res.hudlessRect, res.depthRect, res.outputRect, res.backbufferRect,
+                           res.uiRect, res.maskRect};
+    bool atlas = false;
+    const auto checkRect = [&](ID3D12Resource* resource, Dx12Rect& r, uint32_t w, uint32_t h, bool fixed) {
+        if (!(r.x || r.y || r.width || r.height)) {
+            r = {0, 0, w, h};
+            return true;
+        }
+        if (!resource || !r.width || !r.height || (fixed && (r.width != w || r.height != h))) return false;
+        const auto desc = resource->GetDesc();
+        if (uint64_t(r.x) + r.width > desc.Width || uint64_t(r.y) + r.height > desc.Height) return false;
+        atlas |= r.x || r.y || r.width != w || r.height != h || desc.Width != w || desc.Height != h;
+        return true;
+    };
+    if (!checkRect(res.hudless, tail.hudless, outW, outH, false) ||
+        !checkRect(res.depth, tail.depth, depW, depH, true) ||
+        !checkRect(res.output, tail.output, outW, outH, true) ||
+        !checkRect(res.backbuffer, tail.backbuffer, outW, outH, false) ||
+        !checkRect(res.ui, tail.ui, outW, outH, false) ||
+        !checkRect(res.noWarpMask, tail.mask, outW, outH, false)) {
+        lastError_ = "Invalid texture rectangle or inconsistent dispatch extent";
+        return false;
+    }
     const auto validSrgbInput = [&](ID3D12Resource* resource, uint32_t flag) {
         return (res.colorFlags & flag) == 0 ||
                (resource && srgbSrvFormat(resource->GetDesc().Format) != DXGI_FORMAT_UNKNOWN);
@@ -592,7 +626,12 @@ bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan,
         outToken->valid = true;
     }
     const size_t cbOffset = static_cast<size_t>(slot) * kCbStrideBytes;
+    c.flags &= ~(kMatrixJitter | kAtlas);
+    if (atlas) c.flags |= kAtlas;
+    if (usesExtMatrix && (tail.jitter[0] || tail.jitter[1] || tail.jitter[2] || tail.jitter[3]))
+        c.flags |= kMatrixJitter;
     std::memcpy(cbMapped_ + cbOffset, &c, sizeof(WarpConstants));
+    std::memcpy(cbMapped_ + cbOffset + sizeof(c), &tail, sizeof(tail));
 
     D3D12_GPU_VIRTUAL_ADDRESS cbAddr = cbUpload_->GetGPUVirtualAddress() + cbOffset;
     // GPU-timeline late-latch: when an external 128-byte matrixBuffer is supplied on a warped frame,
@@ -605,7 +644,7 @@ bool Dx12FrameWarp::record(ID3D12GraphicsCommandList* cmd, const WarpPlan& plan,
         cmd->ResourceBarrier(1, &toCopy);
         cmd->CopyBufferRegion(cbGpu_.Get(), cbOffset, res.matrixBuffer, 0, sizeof(WarpMatrixBuffer));
         cmd->CopyBufferRegion(cbGpu_.Get(), cbOffset + sizeof(WarpMatrixBuffer), cbUpload_.Get(),
-                              cbOffset + sizeof(WarpMatrixBuffer), sizeof(WarpConstants) - sizeof(WarpMatrixBuffer));
+                              cbOffset + sizeof(WarpMatrixBuffer), sizeof(c) + sizeof(tail) - sizeof(WarpMatrixBuffer));
         D3D12_RESOURCE_BARRIER toCbv{};
         toCbv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCbv.Transition = {cbGpu_.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,

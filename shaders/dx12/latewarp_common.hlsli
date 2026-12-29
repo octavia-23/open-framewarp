@@ -32,6 +32,8 @@ cbuffer WarpConstantsCB : register(b0) {
     uint   scatterGen;    // 1..63 generation stamp in top 6 bits of scatter keys
     float2 pad;
     float4 renderedToHistoryRow[4];
+    float4 matrixJitter; // rendered.xy, target.xy, in NDC
+    uint4 hudlessRect, depthRect, outputRect, backbufferRect, uiRect, maskRect;
 };
 
 static const uint FLAG_HAS_UI          = 1u;
@@ -41,6 +43,45 @@ static const uint FLAG_HDR_OUTPUT      = 8u;
 static const uint FLAG_SRGB_OUTPUT     = 16u;
 static const uint FLAG_HAS_HISTORY     = 32u;
 static const uint FLAG_HISTORY_CONFIDENCE = 64u;
+static const uint FLAG_MATRIX_JITTER = 128u;
+static const uint FLAG_ATLAS = 256u;
+
+uint2 atlasPixel(uint2 px, uint4 rect)
+{
+    if ((flags & FLAG_ATLAS) == 0u) return px;
+    return rect.xy + ((2u * px + 1u) * rect.zw) / (2u * outputSize);
+}
+
+uint2 pointPixel(float2 uv, uint4 rect)
+{
+    return rect.xy + min(uint2(saturate(uv) * rect.zw), rect.zw - 1u);
+}
+
+float readDepth(float2 uv)
+{
+    if ((flags & FLAG_ATLAS) == 0u) return t_Depth.SampleLevel(s_PointClamp, uv, 0.0);
+    return t_Depth.Load(int3(pointPixel(uv, depthRect), 0));
+}
+
+float readMask(float2 uv)
+{
+    if ((flags & FLAG_ATLAS) == 0u) return t_NoWarpMask.SampleLevel(s_PointClamp, uv, 0.0);
+    return t_NoWarpMask.Load(int3(pointPixel(uv, maskRect), 0));
+}
+
+float4 sampleHudless(float2 uv, bool filtered)
+{
+    if ((flags & FLAG_ATLAS) != 0u) {
+        if (!filtered) return t_Hudless.Load(int3(pointPixel(uv, hudlessRect), 0));
+        uint w, h;
+        t_Hudless.GetDimensions(w, h);
+        // Clamp to texel centers so the bilinear footprint cannot cross an atlas seam.
+        float2 p = clamp(uv * hudlessRect.zw, 0.5, float2(hudlessRect.zw) - 0.5);
+        uv = (hudlessRect.xy + p) / float2(w, h);
+    }
+    return filtered ? t_Hudless.SampleLevel(s_LinearClamp, uv, 0.0)
+                    : t_Hudless.SampleLevel(s_PointClamp, uv, 0.0);
+}
 
 float4 storeColor(float3 rgb)
 {
@@ -56,6 +97,24 @@ float4 storeColor(float3 rgb)
 float4 mulRowVec(float4 v, float4 rows[4])
 {
     return v.x * rows[0] + v.y * rows[1] + v.z * rows[2] + v.w * rows[3];
+}
+
+// Move stable clip coordinates into the source projection's jittered space,
+// then remove the destination projection's jitter using the resulting W.
+float4 projectRendered(float4 v)
+{
+    if ((flags & FLAG_MATRIX_JITTER) != 0u) v.xy += matrixJitter.xy * v.w;
+    float4 p = mulRowVec(v, renderedToTargetRow);
+    if ((flags & FLAG_MATRIX_JITTER) != 0u) p.xy -= matrixJitter.zw * p.w;
+    return p;
+}
+
+float4 projectTarget(float4 v)
+{
+    if ((flags & FLAG_MATRIX_JITTER) != 0u) v.xy += matrixJitter.zw * v.w;
+    float4 p = mulRowVec(v, targetToRenderedRow);
+    if ((flags & FLAG_MATRIX_JITTER) != 0u) p.xy -= matrixJitter.xy * p.w;
+    return p;
 }
 
 float2 uvToNdc(float2 uv)
@@ -120,7 +179,7 @@ bool isNoWarp(int2 px)
         return false;
     }
     float2 uv = (float2(px) + 0.5) * invOutputSize;
-    return t_NoWarpMask.SampleLevel(s_PointClamp, uv, 0.0) > noWarpThreshold;
+    return readMask(uv) > noWarpThreshold;
 }
 
 // Temporal disocclusion fill with layered rejection:
@@ -141,12 +200,12 @@ float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, 
     const float rawDepth = depthInverted != 0u ? orderedDepth : 1.0 - orderedDepth;
     const float2 backgroundUv = (float2(backgroundSrc) + 0.5) * invOutputSize;
     const float4 renderedBg = float4(uvToNdc(backgroundUv), rawDepth, 1.0);
-    const float4 targetBg = mulRowVec(renderedBg, renderedToTargetRow);
+    const float4 targetBg = projectRendered(renderedBg);
     if (!clipInViewVolume(targetBg)) return fallback;
 
     const float2 dstUv = (float2(dstPx) + 0.5) * invOutputSize;
     const float4 targetHole = float4(uvToNdc(dstUv), targetBg.z / targetBg.w, 1.0);
-    const float4 rendered = mulRowVec(targetHole, targetToRenderedRow);
+    const float4 rendered = projectTarget(targetHole);
     const float4 history = mulRowVec(rendered, renderedToHistoryRow);
     if (!clipInViewVolume(history)) return fallback;
     const float2 uv = ndcToUv(history.xy / history.w);
@@ -180,7 +239,7 @@ float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, 
                     anchorDepthOk = false;
                 }
             }
-            const float3 curBg = t_Hudless.Load(int3(backgroundSrc, 0)).rgb;
+            const float3 curBg = t_Hudless.Load(int3(atlasPixel(backgroundSrc, hudlessRect), 0)).rgb;
             if (anchorDepthOk && all(isfinite(curBg))) {
                 const float4 r4 = t_HistoryColor.GatherRed(s_PointClamp, histBgUv);
                 const float4 g4 = t_HistoryColor.GatherGreen(s_PointClamp, histBgUv);
@@ -214,24 +273,24 @@ float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, 
 
 float3 compositeOutput(int2 dstPx, float2 srcUv, bool warped)
 {
-    float3 hudlessSrc = t_Hudless.Load(int3(dstPx, 0)).rgb;
+    float3 hudlessSrc = t_Hudless.Load(int3(atlasPixel(dstPx, hudlessRect), 0)).rgb;
     if (warped) {
         // Keep point sampling with a mask so filtering cannot pull in a protected pixel.
         hudlessSrc = (flags & FLAG_HAS_NOWARP_MASK) != 0u
-            ? t_Hudless.SampleLevel(s_PointClamp, srcUv, 0.0).rgb
-            : t_Hudless.SampleLevel(s_LinearClamp, srcUv, 0.0).rgb;
+            ? sampleHudless(srcUv, false).rgb
+            : sampleHudless(srcUv, true).rgb;
     }
 
     float4 ui = ((flags & FLAG_HAS_UI) != 0u)
-        ? t_UI.Load(int3(dstPx, 0))
+        ? t_UI.Load(int3(atlasPixel(dstPx, uiRect), 0))
         : float4(0.0, 0.0, 0.0, 0.0);
 
     if (compositeMode == 1u) {
-        float3 bb = t_Backbuffer.Load(int3(dstPx, 0)).rgb;
+        float3 bb = t_Backbuffer.Load(int3(atlasPixel(dstPx, backbufferRect), 0)).rgb;
         if (!warped) {
             return bb;
         }
-        float3 hudlessDst = t_Hudless.Load(int3(dstPx, 0)).rgb;
+        float3 hudlessDst = t_Hudless.Load(int3(atlasPixel(dstPx, hudlessRect), 0)).rgb;
         return clampBackbufferDelta(bb + (hudlessSrc - hudlessDst) * (1.0 - ui.a));
     }
 

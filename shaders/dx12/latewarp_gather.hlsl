@@ -15,16 +15,16 @@ void main(uint3 tid : SV_DispatchThreadID)
     int2 dstPx = int2(tid.xy);
     float2 dstUv = (float2(dstPx) + 0.5) * invOutputSize;
     if (isNoWarp(dstPx)) {
-        rw_Output[dstPx] = storeColor(compositeOutput(dstPx, dstUv, false));
+        rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositeOutput(dstPx, dstUv, false));
         return;
     }
 
-    float rawDepth = t_Depth.SampleLevel(s_PointClamp, dstUv, 0.0);
+    float rawDepth = readDepth(dstUv);
     float4 targetClip = float4(uvToNdc(dstUv), rawDepth, 1.0);
-    float4 renderedClip = mulRowVec(targetClip, targetToRenderedRow);
+    float4 renderedClip = projectTarget(targetClip);
 
     if (!clipInViewVolume(renderedClip)) {
-        rw_Output[dstPx] = storeColor(compositeOutput(dstPx, dstUv, false));
+        rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositeOutput(dstPx, dstUv, false));
         return;
     }
 
@@ -32,5 +32,5 @@ void main(uint3 tid : SV_DispatchThreadID)
     int2 srcPx = int2(clamp(srcUv * float2(outputSize), float2(0.0, 0.0), float2(outputSize) - 1.0));
     bool valid = inBounds01(srcUv) && !isNoWarp(srcPx);
 
-    rw_Output[dstPx] = storeColor(compositeOutput(dstPx, srcUv, valid));
+    rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositeOutput(dstPx, srcUv, valid));
 }

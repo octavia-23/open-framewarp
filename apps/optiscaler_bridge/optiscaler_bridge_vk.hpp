@@ -15,6 +15,137 @@
 
 namespace open_reflex::optiscaler::vk {
 
+inline std::wstring toAbsolutePath(const wchar_t* path)
+{
+    if (!path || !path[0]) return {};
+    const DWORD needed = GetFullPathNameW(path, 0, nullptr, nullptr);
+    if (needed == 0) return path;
+    std::wstring out(needed, L'\0');
+    const DWORD written = GetFullPathNameW(path, needed, out.data(), nullptr);
+    if (written == 0 || written >= needed) return path;
+    out.resize(written);
+    return out;
+}
+
+inline std::wstring currentModuleDirectory(const void* addressInModule)
+{
+    HMODULE mod = nullptr;
+    if (!addressInModule ||
+        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(addressInModule), &mod) ||
+        !mod) {
+        return {};
+    }
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) return {};
+        if (len < buf.size() - 1) {
+            buf.resize(len);
+            break;
+        }
+        if (buf.size() >= 32768) return {};
+        buf.resize(buf.size() * 2);
+    }
+    const size_t sep = buf.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? L"." : buf.substr(0, sep);
+}
+
+inline std::wstring parentDirectory(const std::wstring& path)
+{
+    const size_t sep = path.find_last_of(L"\\/");
+    return sep == std::wstring::npos ? std::wstring{} : path.substr(0, sep);
+}
+
+inline bool fileExists(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+inline bool dirHasGatherSpirv(const std::wstring& dir)
+{
+    if (dir.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(dir.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+    std::wstring gather = dir;
+    if (gather.back() != L'\\' && gather.back() != L'/') gather.push_back(L'\\');
+    gather += L"latewarp_gather.comp.spv";
+    return fileExists(gather);
+}
+
+// Checks explicit env var first, then <moduleDir>\<dllFileName>, then <moduleDir>\open_reflex\<dllFileName>.
+inline std::wstring resolveProviderDllPath(const wchar_t* envVarName, const wchar_t* dllFileName,
+                                           const void* callerAddress, std::vector<std::wstring>& searchedPaths,
+                                           bool* fromEnv = nullptr)
+{
+    searchedPaths.clear();
+    if (fromEnv) *fromEnv = false;
+
+    if (envVarName && envVarName[0]) {
+        wchar_t envBuf[32768]{};
+        const DWORD envLen = GetEnvironmentVariableW(envVarName, envBuf, ARRAYSIZE(envBuf));
+        if (envLen > 0 && envLen < ARRAYSIZE(envBuf)) {
+            if (fromEnv) *fromEnv = true;
+            const std::wstring absEnv = toAbsolutePath(envBuf);
+            searchedPaths.push_back(absEnv);
+            return absEnv;
+        }
+    }
+
+    const std::wstring modDir = currentModuleDirectory(callerAddress);
+    if (!modDir.empty() && dllFileName && dllFileName[0]) {
+        std::wstring candidates[2] = {
+            modDir + L"\\" + dllFileName,
+            modDir + L"\\open_reflex\\" + dllFileName,
+        };
+        for (const auto& candidate : candidates) {
+            searchedPaths.push_back(candidate);
+            if (fileExists(candidate)) return candidate;
+        }
+    }
+    return {};
+}
+
+// Checks explicit env var first, then <dllDir>\shaders, <moduleDir>\shaders, and <moduleDir>\open_reflex\shaders.
+inline std::wstring resolveSpirvDirPath(const wchar_t* envVarName, const std::wstring& resolvedDllPath,
+                                        const void* callerAddress, std::vector<std::wstring>& searchedPaths,
+                                        bool* fromEnv = nullptr)
+{
+    searchedPaths.clear();
+    if (fromEnv) *fromEnv = false;
+
+    if (envVarName && envVarName[0]) {
+        wchar_t envBuf[32768]{};
+        const DWORD envLen = GetEnvironmentVariableW(envVarName, envBuf, ARRAYSIZE(envBuf));
+        if (envLen > 0 && envLen < ARRAYSIZE(envBuf)) {
+            if (fromEnv) *fromEnv = true;
+            const std::wstring absEnv = toAbsolutePath(envBuf);
+            searchedPaths.push_back(absEnv);
+            return absEnv;
+        }
+    }
+
+    std::vector<std::wstring> candidates;
+    const std::wstring dllDir = parentDirectory(resolvedDllPath);
+    if (!dllDir.empty()) candidates.push_back(dllDir + L"\\shaders");
+    const std::wstring modDir = currentModuleDirectory(callerAddress);
+    if (!modDir.empty()) {
+        const std::wstring c1 = modDir + L"\\shaders";
+        const std::wstring c2 = modDir + L"\\open_reflex\\shaders";
+        if (candidates.empty() || candidates.front() != c1) candidates.push_back(c1);
+        if (candidates.empty() || candidates.front() != c2) candidates.push_back(c2);
+    }
+
+    for (const auto& candidate : candidates) {
+        searchedPaths.push_back(candidate);
+        if (dirHasGatherSpirv(candidate)) return candidate;
+    }
+    return {};
+}
+
 using Matrix = std::array<float, 16>;
 using Axis = std::array<float, 3>;
 
@@ -112,7 +243,7 @@ public:
 
     ~PresentBridgeVk() { shutdown(); }
 
-    bool load(const wchar_t* absoluteProviderPath,
+    bool load(const wchar_t* providerPath,
               const wchar_t* spirvDirPath,
               VkPhysicalDevice physicalDevice,
               VkDevice device,
@@ -121,14 +252,20 @@ public:
               PFN_vkGetPhysicalDeviceProperties getPhysicalDeviceProperties,
               bool hasBufferInt64Atomics)
     {
-        if (state_ || !absoluteProviderPath || !spirvDirPath ||
+        if (state_ || !providerPath || !providerPath[0] || !spirvDirPath || !spirvDirPath[0] ||
             physicalDevice == VK_NULL_HANDLE || device == VK_NULL_HANDLE ||
             !getDeviceProcAddr || !getMemoryProperties) {
             return false;
         }
 
+        const std::wstring absProvider = toAbsolutePath(providerPath);
+        const std::wstring absSpirvDir = toAbsolutePath(spirvDirPath);
+        if (absProvider.empty() || absSpirvDir.empty()) return false;
+
         auto state = std::make_unique<State>();
-        state->module = LoadLibraryExW(absoluteProviderPath, nullptr,
+        state->loadedPath = absProvider;
+        state->loadedSpirvDir = absSpirvDir;
+        state->module = LoadLibraryExW(absProvider.c_str(), nullptr,
                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!state->module) return false;
 
@@ -144,7 +281,7 @@ public:
         }
 
         // Load precompiled SPIR-V matching kOutputFormat (default RGBA16F variant names from Open Reflex CMake).
-        std::wstring dir(spirvDirPath);
+        std::wstring dir = absSpirvDir;
         if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir.push_back(L'\\');
         if (!readSpirvFile(dir + L"latewarp_gather.comp.spv", state->gatherSpv)) return false;
 
@@ -184,6 +321,21 @@ public:
     }
 
     bool loaded() const { return state_ != nullptr; }
+    bool usingScatter64() const { return state_ && state_->hasBufferInt64Atomics; }
+    const std::wstring& loadedPath() const
+    {
+        static const std::wstring empty;
+        return state_ ? state_->loadedPath : empty;
+    }
+    const std::wstring& loadedSpirvDir() const
+    {
+        static const std::wstring empty;
+        return state_ ? state_->loadedSpirvDir : empty;
+    }
+    const char* lastFailReason() const
+    {
+        return state_ ? state_->lastFailReason : "notLoaded";
+    }
 
     void shutdown()
     {
@@ -235,15 +387,22 @@ public:
     // Leaves outputImage(slotIndex) in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
     bool record(VkCommandBuffer cmd, size_t slotIndex, const PresentFrameVk& frame)
     {
-        if (!state_ || cmd == VK_NULL_HANDLE || slotIndex >= kMaxSlots ||
+        if (!state_) return false;
+        State& state = *state_;
+        if (cmd == VK_NULL_HANDLE || slotIndex >= kMaxSlots ||
             frame.hudless == VK_NULL_HANDLE || frame.depth == VK_NULL_HANDLE ||
             frame.backbuffer == VK_NULL_HANDLE ||
-            frame.hudless == frame.depth || frame.depth == frame.backbuffer ||
-            (frame.ui != VK_NULL_HANDLE && (frame.ui == frame.hudless || frame.ui == frame.depth || frame.ui == frame.backbuffer)) ||
             !frame.renderedWorldToView || !frame.targetWorldToView || !frame.viewToClip ||
             frame.width == 0 || frame.height == 0 || frame.width > 8192u || frame.height > 8192u ||
             (frame.inputLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
              frame.inputLayout != VK_IMAGE_LAYOUT_GENERAL)) {
+            state.lastFailReason = "invalidArgs";
+            return false;
+        }
+        if (frame.hudless == frame.depth || frame.depth == frame.backbuffer ||
+            (frame.ui != VK_NULL_HANDLE &&
+             (frame.ui == frame.hudless || frame.ui == frame.depth || frame.ui == frame.backbuffer))) {
+            state.lastFailReason = "aliasing";
             return false;
         }
         // Reject non-finite matrix entries early so bad camera data falls back cleanly.
@@ -251,13 +410,19 @@ public:
             if (!std::isfinite(frame.renderedWorldToView[i]) ||
                 !std::isfinite(frame.targetWorldToView[i]) ||
                 !std::isfinite(frame.viewToClip[i])) {
+                state.lastFailReason = "nonFiniteMatrix";
                 return false;
             }
         }
 
-        State& state = *state_;
-        if (state.slots[slotIndex].token.valid) return false;
-        if (!state.ensureResources(frame.width, frame.height)) return false;
+        if (state.slots[slotIndex].token.valid) {
+            state.lastFailReason = "slotBusy";
+            return false;
+        }
+        if (!state.ensureResources(frame.width, frame.height)) {
+            state.lastFailReason = state.anyBusy() ? "resizeBlocked" : "providerError";
+            return false;
+        }
 
         Slot& slot = state.slots[slotIndex];
         const VkImageLayout prevLayout = slot.outputLayout;
@@ -299,6 +464,7 @@ public:
         if (state.evaluate(state.provider, cmd, &eval, &slot.token) != 0) {
             if (slot.token.valid) state.discard(state.provider, &slot.token);
             slot.token = {};
+            state.lastFailReason = "providerError";
             return false;
         }
 
@@ -306,6 +472,7 @@ public:
                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         slot.outputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        state.lastFailReason = "ok";
         return true;
     }
 
@@ -363,6 +530,9 @@ private:
 
     struct State {
         HMODULE module = nullptr;
+        std::wstring loadedPath;
+        std::wstring loadedSpirvDir;
+        const char* lastFailReason = "none";
         decltype(&OpenReflex_LatewarpVk_Create) create = nullptr;
         decltype(&OpenReflex_LatewarpVk_Destroy) destroy = nullptr;
         decltype(&OpenReflex_LatewarpVk_EvaluateFenced) evaluate = nullptr;

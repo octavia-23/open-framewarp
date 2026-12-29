@@ -68,13 +68,17 @@ public:
     double delayMs() const { return delayMs_.load(std::memory_order_relaxed); }
     double decayMs() const { return decayMs_.load(std::memory_order_relaxed); }
     bool delayLocked() const { return delayLocked_.load(std::memory_order_relaxed); }
+    double maxWarpDeg() const { return maxWarpDeg_.load(std::memory_order_relaxed); }
+    bool invertY() const { return invertY_.load(std::memory_order_relaxed); }
     uint64_t sampleCount() const { return sampleCount_.load(std::memory_order_relaxed); }
+    int64_t rawTotalDx() const { return rawTotalDx_.load(std::memory_order_relaxed); }
 
     // Injects a synthetic raw-mouse sample at timestamp `qpcSec` (used by unit selftests).
     void injectSample(double qpcSec, int32_t dx, int32_t dy);
 
     // Computes current clamped warp angle at `nowSec` (or QPC now when `nowSec < 0`).
-    AngleDelta sampleWarpDelta(double nowSec = -1.0, double* latestReportTimeSec = nullptr);
+    AngleDelta sampleWarpDelta(double nowSec = -1.0, double* latestReportTimeSec = nullptr,
+                               double captureTimeSec = 0.0);
 
     // Consumer thread only. Keep calibration history while discarding paused motion.
     void resetWarpDelta();
@@ -97,6 +101,7 @@ private:
     std::array<Sample, kRingSize> ring_{};
     uint64_t writeIdx_ = 0;
     std::atomic<uint64_t> sampleCount_{0};
+    std::atomic<int64_t> rawTotalDx_{0};
 
     // Cumulative yaw/pitch updated only on the input thread (or injectSample).
     double cumYaw_ = 0.0;
@@ -107,6 +112,7 @@ private:
     double leakyPitch_ = 0.0;
     double lastConsumedYaw_ = 0.0;
     double lastConsumedPitch_ = 0.0;
+    double anchorCapture_ = 0, anchorStart_ = 0;
     double lastSampleTime_ = 0.0;
     uint64_t resumeIndex_ = 0;
     Sample resumeBaseline_{};

@@ -105,10 +105,8 @@ typedef struct OpenReflexLatewarpEvalDescEx {
     uint32_t version;                    // OPEN_REFLEX_PROVIDER_EVAL_EX_VERSION
     OpenReflexLatewarpEvalDesc base;     // Standard ABI v2 eval descriptor
 
-    // Signed NDC projection jitter offsets removed on the CPU timeline before
-    // building warp matrices (matches WarpDispatchConfig::*ProjectionJitter).
-    // Non-zero jitter requires CPU 4-matrix pointers (rejected with -9 when
-    // paired with a GPU matrixBuffer on a warped frame).
+    // Signed NDC offsets are removed from CPU projections or applied around
+    // the GPU matrix pair. Supply zero offsets for already corrected matrices.
     float renderedJitterX;
     float renderedJitterY;
     float targetJitterX;
@@ -120,8 +118,8 @@ typedef struct OpenReflexLatewarpEvalDescEx {
     // Per-resource subrects ({0,0,0,0} = full expected extent).
     // Negative origins, half-zero dims, non-zero subrect on null resource,
     // or out-of-bounds rects return -7.
-    // Valid cropped or non-zero-origin subrects return -8 until Dx12FrameWarp
-    // shaders carry native subrect bounds.
+    // Output and depth rectangles define dispatch extents. Other input rectangles
+    // map to the output in normalized coordinates. Pixels outside output are preserved.
     OpenReflexLatewarpSubrect hudlessSubrect;
     OpenReflexLatewarpSubrect depthSubrect;
     OpenReflexLatewarpSubrect outputSubrect;
@@ -160,8 +158,8 @@ ORFX_API int32_t OpenReflex_Latewarp_EvaluateFenced(OpenReflexLatewarpHandle han
 // ABI v2 binary compatibility.
 // Additional error codes:
 //   -7: invalid subrect (negative origin, half-zero dims, OOB, or non-zero on null resource)
-//   -8: valid cropped/offset subrect unsupported by current Dx12FrameWarp shaders
-//   -9: unsupported evalFlags bits or non-zero jitter combined with GPU matrixBuffer
+//   -8: reserved for older providers without crop support
+//   -9: unsupported evalFlags bits
 ORFX_API int32_t OpenReflex_Latewarp_EvaluateFencedEx(OpenReflexLatewarpHandle handle,
                                                       ID3D12GraphicsCommandList* cmdList,
                                                       const OpenReflexLatewarpEvalDescEx* desc,
