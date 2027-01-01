@@ -99,6 +99,10 @@ public:
     // ScatterResolve to re-clear so stale pixels can never leak into later frames.
     void discardFrame(const WarpFrameToken& token);
 
+    // Returns true if `token` is still live but was invalidated by discarding an
+    // earlier ScatterResolve frame that cleared the shared scatter buffer in the same epoch.
+    bool isTokenInvalidated(const WarpFrameToken& token) const;
+
     uint32_t inFlightCount() const;
     static constexpr uint32_t ringSize() { return kFrameRingSize; }
 
@@ -144,11 +148,16 @@ private:
     bool slotInUse_[kFrameRingSize] = {};
     uint64_t slotTokenId_[kFrameRingSize] = {};
     bool slotIsPassthrough_[kFrameRingSize] = {};
+    bool slotIsScatter_[kFrameRingSize] = {};
+    bool slotClearedScatter_[kFrameRingSize] = {};
+    bool slotInvalidated_[kFrameRingSize] = {};
     bool slotUsesExternalMatrix_[kFrameRingSize] = {};
+    uint64_t slotClearEpoch_[kFrameRingSize] = {};
     uint64_t nextTokenId_ = 1;
+    uint64_t clearEpoch_ = 0;
     bool scatterDirty_ = true;
     bool scatterEverUsed_ = false;
-    VkDeviceSize maxStorageBufferRange_ = UINT64_MAX;
+    VkDeviceSize maxStorageBufferRange_ = 128ull * 1024ull * 1024ull;
 
     VkBuffer uboBuffer_ = VK_NULL_HANDLE;
     VkDeviceMemory uboMemory_ = VK_NULL_HANDLE;

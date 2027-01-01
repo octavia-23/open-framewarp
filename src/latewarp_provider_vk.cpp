@@ -278,12 +278,8 @@ ORFX_VK_API int32_t OpenReflex_LatewarpVk_EvaluateFenced(OpenReflexLatewarpVkHan
         return -4;
     }
 
-    const uint32_t knownColorFlags = OPEN_REFLEX_VK_COLOR_HUDLESS_SRGB |
-                                     OPEN_REFLEX_VK_COLOR_BACKBUFFER_SRGB |
-                                     OPEN_REFLEX_VK_COLOR_UI_SRGB |
-                                     OPEN_REFLEX_VK_COLOR_OUTPUT_SRGB;
-    if ((desc->colorFlags & ~knownColorFlags) != 0u) {
-        handle->lastError = "Unsupported colorFlags bits passed to OpenReflex_LatewarpVk_EvaluateFenced";
+    if (desc->colorFlags != 0u) {
+        handle->lastError = "sRGB/colorFlags conversions are not supported in the Vulkan backend; colorFlags must be 0";
         return -4;
     }
 
@@ -307,6 +303,13 @@ ORFX_VK_API int32_t OpenReflex_LatewarpVk_EvaluateFenced(OpenReflexLatewarpVkHan
     const bool haveHistoryCam = desc->historyWorldToView && desc->historyViewToClip;
     if (anyHistoryCam && !haveHistoryCam) {
         handle->lastError = "Incomplete history camera: supply both historyWorldToView and historyViewToClip";
+        return -4;
+    }
+    const bool haveRenderedCam = desc->renderedWorldToView && desc->renderedViewToClip;
+    const bool wantsHistory = haveHistoryCam && desc->historyHudless != VK_NULL_HANDLE &&
+                              desc->historyDepth != VK_NULL_HANDLE;
+    if (usesExternalMatrix && wantsHistory && !haveRenderedCam) {
+        handle->lastError = "Temporal history with GPU matrixBuffer requires renderedWorldToView and renderedViewToClip";
         return -4;
     }
 
@@ -342,12 +345,15 @@ ORFX_VK_API int32_t OpenReflex_LatewarpVk_EvaluateFenced(OpenReflexLatewarpVkHan
     if (desc->isRenderedFrame == 0u && !usesExternalMatrix && havePointers) {
         cfg.targetCamera = {loadMat4(desc->targetWorldToView), loadMat4(desc->targetViewToClip)};
         cfg.renderedCamera = {loadMat4(desc->renderedWorldToView), loadMat4(desc->renderedViewToClip)};
+    } else if (usesExternalMatrix && haveRenderedCam) {
+        cfg.targetCamera = {open_reflex::Mat4::identity(), open_reflex::Mat4::identity()};
+        cfg.renderedCamera = {loadMat4(desc->renderedWorldToView), loadMat4(desc->renderedViewToClip)};
     } else {
         cfg.targetCamera = {open_reflex::Mat4::identity(), open_reflex::Mat4::identity()};
         cfg.renderedCamera = cfg.targetCamera;
     }
 
-    if (haveHistoryCam && desc->historyHudless != VK_NULL_HANDLE && desc->historyDepth != VK_NULL_HANDLE) {
+    if (wantsHistory) {
         cfg.historyCamera = open_reflex::CameraState{
             loadMat4(desc->historyWorldToView),
             loadMat4(desc->historyViewToClip)

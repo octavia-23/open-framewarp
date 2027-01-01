@@ -192,6 +192,19 @@ bool isNoWarp(int2 px)
 //      into history; when all 4 anchor depth taps match, compares current vs prior
 //      2x2 RGB footprint to reject color-shifted/flashed/moving surfaces over static
 //      depth while preserving legitimate hidden background detail (e.g. behind poles).
+bool depthKeysMatch(uint expected25, uint actual25)
+{
+    if (abs(int(expected25) - int(actual25)) <= 0x2000) {
+        return true;
+    }
+    // Float32 exponent bits jump discontinuously between exact 0.0 and tiny positive
+    // depths (e.g. 1e-7 maps to ~0x019EB5FC in depth25). Accept small absolute drift
+    // near the far plane (ordered == 0.0) without loosening near-plane (ordered == 1.0) precision.
+    float eOrd = asfloat(expected25 << 5u);
+    float aOrd = asfloat(actual25 << 5u);
+    return abs(eOrd - aOrd) <= 1e-5;
+}
+
 float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, float3 fallback)
 {
     if ((flags & FLAG_HAS_HISTORY) == 0u) return fallback;
@@ -215,7 +228,7 @@ float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, 
     const float4 depthSamples = t_HistoryDepth.GatherRed(s_PointClamp, uv);
     [unroll] for (int i = 0; i < 4; ++i) {
         const uint actual = (packDepthKey(depthSamples[i], false) >> 1) & 0x1FFFFFFu;
-        if (!isfinite(depthSamples[i]) || abs(int(expected) - int(actual)) > 0x2000) return fallback;
+        if (!isfinite(depthSamples[i]) || !depthKeysMatch(expected, actual)) return fallback;
     }
     float reliability = 1.0;
     if ((flags & FLAG_HISTORY_CONFIDENCE) != 0u) {
@@ -235,7 +248,7 @@ float3 resolveTemporalHole(int2 dstPx, uint2 backgroundSrc, uint backgroundKey, 
             bool anchorDepthOk = true;
             [unroll] for (int i = 0; i < 4; ++i) {
                 const uint actualBg = (packDepthKey(bgDepths[i], false) >> 1) & 0x1FFFFFFu;
-                if (!isfinite(bgDepths[i]) || abs(int(expectedBg) - int(actualBg)) > 0x2000) {
+                if (!isfinite(bgDepths[i]) || !depthKeysMatch(expectedBg, actualBg)) {
                     anchorDepthOk = false;
                 }
             }

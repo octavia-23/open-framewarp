@@ -1,5 +1,6 @@
 #include "open_reflex/latewarp_provider_vk.h"
 #include "open_reflex/math.hpp"
+#include "open_reflex/vulkan_backend.hpp"
 #include "winlator_framewarp_shim.hpp"
 
 #include <array>
@@ -532,6 +533,20 @@ void testTokenRing()
     CHECK(!ring.attachRecorded(0, makeTok(999, 0), fA));
     CHECK(!ring.attachRecorded(8, makeTok(999, 0), fA));
     CHECK(ring.drainAll([](VkFence) { return true; }, onRetire, onDiscard));
+
+    // Bug 7: drainAll must NOT silently retire a Submitted slot with null fence or null waitFenceFn
+    CHECK(ring.configure(2));
+    CHECK(ring.attachRecorded(0, makeTok(300, 0), VK_NULL_HANDLE));
+    CHECK(ring.markSubmitted(0, 300));
+    CHECK(!ring.drainAll([](VkFence) { return true; }, onRetire, onDiscard));
+    CHECK(ring.isSlotBusy(0));
+    CHECK(ring.attachRecorded(1, makeTok(301, 1), fA));
+    CHECK(ring.markSubmitted(1, 301));
+    CHECK(!ring.drainAll(nullptr, onRetire, onDiscard));
+    CHECK(ring.isSlotBusy(1));
+    CHECK(ring.discardOnSubmitFailure(0, 300, onDiscard));
+    CHECK(ring.drainAll([](VkFence) { return true; }, onRetire, onDiscard));
+    CHECK(ring.inFlightCount() == 0);
 }
 
 void testLayoutBarriers()
@@ -615,6 +630,21 @@ void testLayoutBarriers()
     CHECK(recordWarpExitBarrier(cmd, &mockCmdPipelineBarrier, imgOut, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, &err));
     CHECK(g_mock.barriers[2].imageBarriers[0].dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT);
     CHECK(g_mock.barriers[2].dstStageMask == VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+    // History barrier support
+    g_mock.barriers.clear();
+    const VkImage imgHistColor = makeMockHandle<VkImage>(0x6);
+    const VkImage imgHistDepth = makeMockHandle<VkImage>(0x7);
+    entry.historyHudless = imgHistColor;
+    entry.historyDepth = imgHistDepth;
+    entry.historyDepthHasStencil = true;
+    CHECK(recordWarpEntryBarriers(cmd, &mockCmdPipelineBarrier, entry, &err));
+    CHECK(g_mock.barriers.size() == 1);
+    CHECK(g_mock.barriers[0].imageBarriers.size() == 7);
+    CHECK(g_mock.barriers[0].imageBarriers[4].image == imgHistColor);
+    CHECK(g_mock.barriers[0].imageBarriers[5].image == imgHistDepth);
+    CHECK(g_mock.barriers[0].imageBarriers[5].subresourceRange.aspectMask ==
+          (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
 struct MockPresentState {
@@ -804,6 +834,13 @@ void testProviderCAbi()
     ev.colorFlags = 1u << 20; // unsupported bit
     CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == -4);
 
+    // Bug 8: known sRGB colorFlags bits are not implemented on Vulkan and must be rejected
+    ev = makeValidEvalDesc(smallTargetV, renderedV, proj);
+    ev.colorFlags = OPEN_REFLEX_VK_COLOR_HUDLESS_SRGB;
+    CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == -4);
+    ev.colorFlags = OPEN_REFLEX_VK_COLOR_OUTPUT_SRGB;
+    CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == -4);
+
     ev = makeValidEvalDesc(smallTargetV, renderedV, proj);
     ev.historyWorldToView = renderedV.m.data(); // partial history camera
     CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == -4);
@@ -891,6 +928,38 @@ void testProviderCAbi()
     CHECK(OpenReflex_LatewarpVk_UpdateLateLatch(handle, &ext, &mb) == -7);
     OpenReflex_LatewarpVk_Retire(handle, &ext);
 
+    // Bug 1: external matrixBuffer + temporal history requires rendered camera pointers
+    const Mat4 histV = makeYawView(-2.0f);
+    ev = makeValidEvalDesc(largeTargetV, renderedV, proj);
+    ev.targetWorldToView = nullptr;
+    ev.targetViewToClip = nullptr;
+    ev.renderedWorldToView = nullptr;
+    ev.renderedViewToClip = nullptr;
+    ev.matrixBuffer = makeMockHandle<VkBuffer>(0xAB03);
+    ev.matrixBufferOffset = 0;
+    ev.historyHudless = makeMockHandle<VkImageView>(0x44);
+    ev.historyDepth = makeMockHandle<VkImageView>(0x55);
+    ev.historyWorldToView = histV.m.data();
+    ev.historyViewToClip = proj.m.data();
+    CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == -4);
+
+    // With rendered camera supplied alongside external matrixBuffer, history succeeds
+    // and renderedToHistory is computed from the real renderedCamera (not identity).
+    ev.renderedWorldToView = renderedV.m.data();
+    ev.renderedViewToClip = proj.m.data();
+    CHECK(OpenReflex_LatewarpVk_EvaluateFenced(handle, cmd, &ev, &tok) == 0);
+    {
+        WarpMatrixBuffer expectedHist{};
+        const CameraState renderedCam{renderedV, proj};
+        const CameraState histCam{histV, proj};
+        CHECK(buildWarpMatrices(histCam, renderedCam, expectedHist));
+        WarpConstants uploaded{};
+        std::memcpy(&uploaded, g_mock.uboStorage.data() + 256u * tok.slot, sizeof(uploaded));
+        CHECK((uploaded.flags & kWarpHasHistory) != 0u);
+        CHECK(nearlyEqual(uploaded.renderedToHistory, expectedHist.renderedToTarget, 1e-4f));
+    }
+    OpenReflex_LatewarpVk_Retire(handle, &tok);
+
     // Retire remaining slots and test WinlatorRendererShim integration
     for (uint32_t i = 1; i < 8; ++i) {
         OpenReflex_LatewarpVk_Retire(handle, &tokens[i]);
@@ -902,8 +971,10 @@ void testProviderCAbi()
     ev = makeValidEvalDesc(smallTargetV, renderedV, proj);
     OpenReflexLatewarpVkToken shimTok{};
     CHECK(shim.recordWarp(2, cmd, ev, makeMockHandle<VkFence>(0xF999), &shimTok) == 0);
+    CHECK(shim.updateLateLatch(shimTok, mb) == 0);
     CHECK(shim.tokenRing().isSlotBusy(2));
     CHECK(shim.discardOnSubmitFailure(2, shimTok.tokenId));
+    CHECK(shim.updateLateLatch(shimTok, mb) == -7);
     CHECK(!shim.tokenRing().isSlotBusy(2));
 
     // Thread-local error isolation
@@ -933,6 +1004,107 @@ void testProviderCAbi()
     OpenReflex_LatewarpVk_Destroy(handle);
 }
 
+void testVulkanBackendInvariants()
+{
+    g_mock.reset();
+    // Bug 3: maxStorageBufferRange == 0 && getPhysicalDeviceProperties == nullptr
+    // must enforce the Vulkan 128 MiB floor (not UINT64_MAX).
+    {
+        VulkanWarpCreateInfo ci{};
+        ci.physicalDevice = makeMockHandle<VkPhysicalDevice>(0x101);
+        ci.device = makeMockHandle<VkDevice>(0x202);
+        ci.getDeviceProcAddr = &mockGetDeviceProcAddr;
+        ci.getMemoryProperties = &mockGetMemProps;
+        ci.getPhysicalDeviceProperties = nullptr;
+        ci.maxStorageBufferRange = 0;
+        ci.gatherSpirv = kFakeSpirv;
+        ci.gatherSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.scatterSpirv = kFakeSpirv;
+        ci.scatterSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.resolveSpirv = kFakeSpirv;
+        ci.resolveSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.hasBufferInt64Atomics = true;
+        ci.outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+        VulkanFrameWarp backend;
+        // 4097 * 4096 * 8 = 134,250,496 bytes > 128 MiB -> rejected
+        ci.maxWidth = 4097;
+        ci.maxHeight = 4096;
+        CHECK(!backend.init(ci));
+
+        // 4096 * 4096 * 8 = 134,217,728 bytes == 128 MiB -> accepted
+        ci.maxWidth = 4096;
+        ci.maxHeight = 4096;
+        CHECK(backend.init(ci));
+        backend.shutdown();
+    }
+
+    // Bug 2: discarding an earlier ScatterResolve clear invalidates later in-flight
+    // ScatterResolve frames in the same epoch and forces the next frame to re-clear.
+    {
+        VulkanWarpCreateInfo ci{};
+        ci.physicalDevice = makeMockHandle<VkPhysicalDevice>(0x101);
+        ci.device = makeMockHandle<VkDevice>(0x202);
+        ci.getDeviceProcAddr = &mockGetDeviceProcAddr;
+        ci.getMemoryProperties = &mockGetMemProps;
+        ci.getPhysicalDeviceProperties = &mockGetPhysProps;
+        ci.maxWidth = 1280;
+        ci.maxHeight = 720;
+        ci.gatherSpirv = kFakeSpirv;
+        ci.gatherSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.scatterSpirv = kFakeSpirv;
+        ci.scatterSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.resolveSpirv = kFakeSpirv;
+        ci.resolveSpirvSizeBytes = sizeof(kFakeSpirv);
+        ci.hasBufferInt64Atomics = true;
+        ci.outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+        VulkanFrameWarp backend;
+        CHECK(backend.init(ci));
+
+        const VkCommandBuffer cmd = makeMockHandle<VkCommandBuffer>(0xC0DE);
+        const Mat4 proj = makePersp();
+        WarpDispatchConfig cfg{};
+        cfg.width = 1280;
+        cfg.height = 720;
+        cfg.renderedCamera = {makeYawView(0.0f), proj};
+        cfg.targetCamera = {makeYawView(10.0f), proj};
+        const WarpPlan plan = planFrameWarp(cfg);
+        CHECK(plan.valid && plan.path == WarpPath::ScatterResolve);
+
+        VulkanWarpViews views{};
+        views.hudless = makeMockHandle<VkImageView>(0x11);
+        views.depth = makeMockHandle<VkImageView>(0x22);
+        views.output = makeMockHandle<VkImageView>(0x33);
+        views.inputLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        views.outputLayout = VK_IMAGE_LAYOUT_GENERAL;
+        views.outputFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+
+        WarpFrameToken tokA{}, tokB{}, tokC{};
+        CHECK(backend.record(cmd, plan, views, &tokA));
+        CHECK(tokA.clearedScatter);
+        CHECK(backend.record(cmd, plan, views, &tokB));
+        CHECK(!tokB.clearedScatter);
+        CHECK(!backend.isTokenInvalidated(tokB));
+
+        // Discard A -> B becomes invalidated and rejects late-latch updates
+        backend.discardFrame(tokA);
+        CHECK(backend.isTokenInvalidated(tokB));
+        WarpMatrixBuffer mb{};
+        CHECK(!backend.updateLateLatchMatrices(tokB, mb));
+
+        // Next ScatterResolve C must force a fresh clear and is valid
+        CHECK(backend.record(cmd, plan, views, &tokC));
+        CHECK(tokC.clearedScatter);
+        CHECK(!backend.isTokenInvalidated(tokC));
+        CHECK(backend.updateLateLatchMatrices(tokC, mb));
+
+        backend.discardFrame(tokB);
+        backend.retireFrame(tokC);
+        backend.shutdown();
+    }
+}
+
 } // namespace
 
 int main()
@@ -942,6 +1114,7 @@ int main()
     testLayoutBarriers();
     testPacingHelper();
     testProviderCAbi();
+    testVulkanBackendInvariants();
 
     std::cout << "test_android_winlator_shim: " << g_passed << " passed, "
               << g_failed << " failed" << std::endl;

@@ -272,7 +272,7 @@ bool VulkanFrameWarp::init(const VulkanWarpCreateInfo& info)
         maxStorageBufferRange_ = props.limits.maxStorageBufferRange;
     }
     if (maxStorageBufferRange_ == 0) {
-        maxStorageBufferRange_ = UINT64_MAX;
+        maxStorageBufferRange_ = 128ull * 1024ull * 1024ull;
     }
     const VkDeviceSize requestedScatterBytes = static_cast<VkDeviceSize>(info.maxWidth) * info.maxHeight * sizeof(uint64_t);
     if (requestedScatterBytes > maxStorageBufferRange_) {
@@ -391,14 +391,19 @@ void VulkanFrameWarp::shutdown()
     scatterGen_ = 0;
     scatterDirty_ = true;
     scatterEverUsed_ = false;
-    maxStorageBufferRange_ = UINT64_MAX;
+    maxStorageBufferRange_ = 128ull * 1024ull * 1024ull;
     ringSlot_ = 0;
     nextTokenId_ = 1;
+    clearEpoch_ = 0;
     for (uint32_t i = 0; i < kFrameRingSize; ++i) {
         slotInUse_[i] = false;
         slotTokenId_[i] = 0;
         slotIsPassthrough_[i] = false;
+        slotIsScatter_[i] = false;
+        slotClearedScatter_[i] = false;
+        slotInvalidated_[i] = false;
         slotUsesExternalMatrix_[i] = false;
+        slotClearEpoch_[i] = 0;
     }
     lastOutW_ = 0;
     lastOutH_ = 0;
@@ -509,6 +514,10 @@ bool VulkanFrameWarp::updateLateLatchMatrices(const WarpFrameToken& token, const
         lastError_ = "Cannot CPU late-latch a slot that uses a GPU matrix buffer";
         return false;
     }
+    if (slotInvalidated_[token.slot]) {
+        lastError_ = "Slot invalidated because an earlier ScatterResolve clear in the same epoch was discarded";
+        return false;
+    }
     std::memcpy(uboMapped_ + kUboStrideBytes * token.slot, &matrices, sizeof(WarpMatrixBuffer));
     return true;
 }
@@ -522,7 +531,11 @@ void VulkanFrameWarp::retireFrame(const WarpFrameToken& token)
     slotInUse_[token.slot] = false;
     slotTokenId_[token.slot] = 0;
     slotIsPassthrough_[token.slot] = false;
+    slotIsScatter_[token.slot] = false;
+    slotClearedScatter_[token.slot] = false;
+    slotInvalidated_[token.slot] = false;
     slotUsesExternalMatrix_[token.slot] = false;
+    slotClearEpoch_[token.slot] = 0;
 }
 
 void VulkanFrameWarp::discardFrame(const WarpFrameToken& token)
@@ -531,14 +544,39 @@ void VulkanFrameWarp::discardFrame(const WarpFrameToken& token)
         !slotInUse_[token.slot] || slotTokenId_[token.slot] != token.tokenId) {
         return;
     }
-    if (token.clearedScatter) {
+    const bool cleared = slotClearedScatter_[token.slot];
+    const uint64_t discardedEpoch = slotClearEpoch_[token.slot];
+    const uint64_t discardedTokenId = slotTokenId_[token.slot];
+    if (cleared) {
         scatterDirty_ = true;
         scatterGen_ = 0;
+        // Any later live ScatterResolve frame recorded in the same clear epoch skipped
+        // clearing on the assumption that this frame's cmdFillBuffer would execute first.
+        // Mark those dependent slots invalidated so callers cannot safely late-latch/submit them.
+        for (uint32_t i = 0; i < kFrameRingSize; ++i) {
+            if (i != token.slot && slotInUse_[i] && slotIsScatter_[i] &&
+                slotClearEpoch_[i] == discardedEpoch && slotTokenId_[i] > discardedTokenId) {
+                slotInvalidated_[i] = true;
+            }
+        }
     }
     slotInUse_[token.slot] = false;
     slotTokenId_[token.slot] = 0;
     slotIsPassthrough_[token.slot] = false;
+    slotIsScatter_[token.slot] = false;
+    slotClearedScatter_[token.slot] = false;
+    slotInvalidated_[token.slot] = false;
     slotUsesExternalMatrix_[token.slot] = false;
+    slotClearEpoch_[token.slot] = 0;
+}
+
+bool VulkanFrameWarp::isTokenInvalidated(const WarpFrameToken& token) const
+{
+    if (!token.valid || token.tokenId == 0 || token.slot >= kFrameRingSize ||
+        !slotInUse_[token.slot] || slotTokenId_[token.slot] != token.tokenId) {
+        return false;
+    }
+    return slotInvalidated_[token.slot];
 }
 
 uint32_t VulkanFrameWarp::inFlightCount() const
@@ -609,6 +647,7 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
         c.renderedToTarget = Mat4::identity();
     }
     bool needClear = false;
+    uint64_t slotEpoch = 0;
     if (isScatter) {
         if (scatterDirty_ || scatterGen_ == 0 || scatterGen_ >= 63 || outW != lastOutW_ || outH != lastOutH_) {
             scatterGen_ = 1;
@@ -616,9 +655,11 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
             lastOutH_ = outH;
             scatterDirty_ = false;
             needClear = true;
+            ++clearEpoch_;
         } else {
             ++scatterGen_;
         }
+        slotEpoch = clearEpoch_;
         c.scatterGen = scatterGen_;
     }
     const uint64_t tokId = nextTokenId_++;
@@ -626,7 +667,11 @@ bool VulkanFrameWarp::record(VkCommandBuffer cmd, const WarpPlan& plan, const Vu
     slotInUse_[slot] = true;
     slotTokenId_[slot] = tokId;
     slotIsPassthrough_[slot] = isPassthrough;
+    slotIsScatter_[slot] = isScatter;
+    slotClearedScatter_[slot] = needClear;
+    slotInvalidated_[slot] = false;
     slotUsesExternalMatrix_[slot] = usesExternalMatrix;
+    slotClearEpoch_[slot] = slotEpoch;
     if (outToken) {
         outToken->tokenId = tokId;
         outToken->slot = slot;

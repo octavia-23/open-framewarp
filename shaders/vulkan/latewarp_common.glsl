@@ -130,6 +130,19 @@ bool isNoWarp(ivec2 px)
 //      into history; when all 4 anchor depth taps match, compares current vs prior
 //      2x2 RGB footprint to reject color-shifted/flashed/moving surfaces over static
 //      depth while preserving legitimate hidden background detail (e.g. behind poles).
+bool depthKeysMatch(uint expected25, uint actual25)
+{
+    if (abs(int(expected25) - int(actual25)) <= 0x2000) {
+        return true;
+    }
+    // Float32 exponent bits jump discontinuously between exact 0.0 and tiny positive
+    // depths (e.g. 1e-7 maps to ~0x019EB5FC in depth25). Accept small absolute drift
+    // near the far plane (ordered == 0.0) without loosening near-plane (ordered == 1.0) precision.
+    float eOrd = uintBitsToFloat(expected25 << 5u);
+    float aOrd = uintBitsToFloat(actual25 << 5u);
+    return abs(eOrd - aOrd) <= 1e-5;
+}
+
 vec3 resolveTemporalHole(ivec2 dstPx, uvec2 backgroundSrc, uint backgroundKey, vec3 fallback)
 {
     if ((cb.flags & FLAG_HAS_HISTORY) == 0u) return fallback;
@@ -154,7 +167,7 @@ vec3 resolveTemporalHole(ivec2 dstPx, uvec2 backgroundSrc, uint backgroundKey, v
     for (int i = 0; i < 4; ++i) {
         const uint actual = (packDepthKey(depthSamples[i], false) >> 1) & 0x1FFFFFFu;
         if (isnan(depthSamples[i]) || isinf(depthSamples[i]) ||
-            abs(int(expected) - int(actual)) > 0x2000) return fallback;
+            !depthKeysMatch(expected, actual)) return fallback;
     }
     float reliability = 1.0;
     if ((cb.flags & FLAG_HISTORY_CONFIDENCE) != 0u) {
@@ -175,7 +188,7 @@ vec3 resolveTemporalHole(ivec2 dstPx, uvec2 backgroundSrc, uint backgroundKey, v
             for (int i = 0; i < 4; ++i) {
                 const uint actualBg = (packDepthKey(bgDepths[i], false) >> 1) & 0x1FFFFFFu;
                 if (isnan(bgDepths[i]) || isinf(bgDepths[i]) ||
-                    abs(int(expectedBg) - int(actualBg)) > 0x2000) {
+                    !depthKeysMatch(expectedBg, actualBg)) {
                     anchorDepthOk = false;
                 }
             }

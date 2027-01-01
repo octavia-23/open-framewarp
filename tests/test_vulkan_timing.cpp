@@ -562,22 +562,76 @@ int main()
     CHECK(feedback.configure({}, chain, api, true, false, 10000000ull));
     CHECK(feedback.present(inspectPresent, {}, present) == VK_SUBOPTIMAL_KHR);
     CHECK(feedback.pendingCount() == 1);
-    // propertiesCounter-only bump: poll() disables for callers that do not recalibrate,
-    // and recalibrate() restores pending_ (minus retired=1 -> 0) and updates period_.
+    // propertiesCounter-only bump: poll() records already-drained reports in the
+    // batch, disables for callers that do not recalibrate, and recalibrate()
+    // restores pending_ (minus retired=1 -> 0), preserves clock phase, and updates period_.
     g_propCounter = 1;
+    const uint64_t acceptedBeforePropBump = feedback.acceptedReports();
     CHECK(feedback.poll([] { return 1000000ull; }) == VK_SUBOPTIMAL_KHR);
     CHECK(!feedback.active());
     CHECK(feedback.lastPropsChanged() && !feedback.lastDomainsChanged());
+    CHECK(feedback.nextRefreshNs(1000000ull) == 0);
+    // Regression test #3: batch report (timestamp 125) was NOT dropped on prop-only bump.
+    CHECK(feedback.acceptedReports() == acceptedBeforePropBump + 1);
     CHECK(feedback.recalibrate());
     CHECK(feedback.active());
     CHECK(feedback.periodNs() == 6944500);
-    // Full domain counter bump: recalibrate() succeeds and preserves active state.
+    // Regression test #4: clock phase (lastNs_ == 125) was preserved across fast-path recalibrate().
+    CHECK(feedback.lastPresentNs() == 125);
+    CHECK(feedback.nextRefreshNs(1000000ull) != 0);
+    CHECK(feedback.nextRefreshNs(1000000ull) == 1000000ull + (6944500ull - (1000000ull - 125ull) % 6944500ull));
+
+    // Full domain counter bump: resets clock phase, does not record stale-epoch reports,
+    // and recalibrate() succeeds and preserves active state.
     g_domCounter = 1;
+    const uint64_t acceptedBeforeDomBump = feedback.acceptedReports();
     CHECK(feedback.poll([] { return 1000000ull; }) == VK_SUBOPTIMAL_KHR);
     CHECK(!feedback.active());
     CHECK(feedback.lastDomainsChanged());
+    CHECK(feedback.acceptedReports() == acceptedBeforeDomBump);
+    CHECK(feedback.lastPresentNs() == 0);
     CHECK(feedback.recalibrate());
     CHECK(feedback.active());
+    CHECK(feedback.lastPresentNs() == 0);
+    CHECK(feedback.nextRefreshNs(1000000ull) == 0);
+
+    // Direct pollExt regression test #3: multi-report batch (4 reports) on prop-only bump
+    // records all valid reports instead of dropping them.
+    clock.reset();
+    g_propCounter = 2;
+    g_domCounter = 1;
+    bool propChanged = false;
+    bool domChanged = false;
+    uint32_t batchRetired = 0;
+    uint64_t expectedProp = 1;
+    uint64_t expectedDom = 1;
+    auto multiReportPropBump = [](VkDevice, const VkPastPresentationTimingInfoEXT* info,
+                                  VkPastPresentationTimingPropertiesEXT* out) -> VkResult {
+        if (info->sType != VK_STRUCTURE_TYPE_PAST_PRESENTATION_TIMING_INFO_EXT ||
+            out->presentationTimingCount < 4) return VK_ERROR_UNKNOWN;
+        out->timingPropertiesCounter = g_propCounter;
+        out->timeDomainsCounter = g_domCounter;
+        for (uint32_t i = 0; i < 4; ++i) {
+            auto& r = out->pPresentationTimings[i];
+            r.pPresentStages[0] = {VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT, 500 + i * 10};
+            r.presentStageCount = 1;
+            r.reportComplete = VK_TRUE;
+            r.timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR;
+            r.timeDomainId = 7;
+        }
+        out->presentationTimingCount = 4;
+        return VK_SUCCESS;
+    };
+    const uint64_t clockAcceptedBefore = clock.acceptedCount();
+    CHECK(clock.pollExt(VK_NULL_HANDLE, VK_NULL_HANDLE, multiReportPropBump, 7,
+                        [] { return 1000ull; }, &expectedProp, &expectedDom, &batchRetired,
+                        VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR, 0, false, 0, 0,
+                        &propChanged, &domChanged) == VK_SUBOPTIMAL_KHR);
+    CHECK(propChanged && !domChanged);
+    CHECK(batchRetired == 4);
+    CHECK(clock.acceptedCount() == clockAcceptedBefore + 4);
+    CHECK(clock.lastSampleNs() == 530);
+    CHECK(clock.nextRefreshNs(1000ull, 100ull) == 1030ull);
 #endif
     return 0;
 }

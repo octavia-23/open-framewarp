@@ -171,7 +171,10 @@ struct InstanceHooks {
 #endif
         // Reserve timing reports only by explicit agreement. Never drain
         // a host application's own GOOGLE queue.
-        if (enabled("OPEN_REFLEX_FIXED_REFRESH") && !has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+        // GOOGLE_display_timing does not report VRR (refreshInterval != refreshDuration),
+        // so on Android/Linux it is strictly gated behind OPEN_REFLEX_FIXED_REFRESH=1.
+        const bool fixedRefreshOptIn = enabled("OPEN_REFLEX_FIXED_REFRESH");
+        if (fixedRefreshOptIn && !has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
 #if defined(VK_EXT_present_timing) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
             bool hostHasPtStruct = false;
             bool hostHasPid2Struct = false;
@@ -185,12 +188,18 @@ struct InstanceHooks {
                     hostPid2Enabled = reinterpret_cast<const VkPhysicalDevicePresentId2FeaturesKHR*>(p)->presentId2 != VK_FALSE;
                 }
             }
-            if (!has(VK_EXT_PRESENT_TIMING_EXTENSION_NAME)) ext = false;
 #ifdef _WIN32
             const bool hostClockReady = (qpcFreq != 0);
 #else
             const bool hostClockReady = true;
 #endif
+            if (!has(VK_EXT_PRESENT_TIMING_EXTENSION_NAME) ||
+                !has(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ||
+                !has(VK_KHR_PRESENT_ID_2_EXTENSION_NAME) ||
+                !hostPid2Enabled ||
+                !hostClockReady) {
+                ext = false;
+            }
             if (!ext && !hostHasPtStruct && hostClockReady) {
                 const auto* instance = physical.pInstanceDispatch;
                 const bool haveSurfCaps2 = instance &&
@@ -252,7 +261,7 @@ struct InstanceHooks {
             }
 #endif
 #ifndef _WIN32
-            if (!ext) {
+            if (!ext && fixedRefreshOptIn) {
                 uint32_t count = 0;
                 if (physical.EnumerateDeviceExtensionProperties(gpu, nullptr, &count, nullptr) == VK_SUCCESS && count) {
                     std::vector<VkExtensionProperties> props(count);
@@ -576,17 +585,27 @@ struct Hooks {
         }
         std::lock_guard lock(chain->mutex);
         const auto end = nowNs();
-        chain->pacer.recordFrame(end);
         if (timeout == UINT64_MAX) return timeout;
         const uint64_t totalElapsed = end > begin ? end - begin : 0;
         return timeout > totalElapsed ? timeout - totalElapsed : 0;
+    }
+
+    static void afterAcquire(const vkroots::VkDeviceDispatch& d, VkSwapchainKHR handle, VkResult result)
+    {
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return;
+        auto chain = findChain(d, handle);
+        if (!chain) return;
+        std::lock_guard lock(chain->mutex);
+        chain->pacer.recordFrame(nowNs());
     }
 
     static VkResult AcquireNextImageKHR(const vkroots::VkDeviceDispatch& d, VkDevice device,
         VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* index)
     {
         timeout = beforeAcquire(d, swapchain, timeout);
-        return d.AcquireNextImageKHR(device, swapchain, timeout, sem, fence, index);
+        const VkResult result = d.AcquireNextImageKHR(device, swapchain, timeout, sem, fence, index);
+        afterAcquire(d, swapchain, result);
+        return result;
     }
 
     static VkResult AcquireNextImage2KHR(const vkroots::VkDeviceDispatch& d, VkDevice device,
@@ -595,7 +614,9 @@ struct Hooks {
         if (!info) return d.AcquireNextImage2KHR(device, info, index);
         auto copy = *info;
         copy.timeout = beforeAcquire(d, info->swapchain, info->timeout);
-        return d.AcquireNextImage2KHR(device, &copy, index);
+        const VkResult result = d.AcquireNextImage2KHR(device, &copy, index);
+        afterAcquire(d, info->swapchain, result);
+        return result;
     }
 };
 } // namespace

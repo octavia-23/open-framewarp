@@ -94,6 +94,7 @@ public:
 private:
     struct Axis {
         double last{}, derivative{}, smooth{}, velocity{};
+        bool initialized{};
         double update(double sample, double dt);
     };
     Axis axes_[3]{};

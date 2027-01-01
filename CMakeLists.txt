@@ -273,7 +273,7 @@ if(OPEN_REFLEX_BUILD_TESTS)
 
     if(TARGET open_latewarp_provider_vk AND TARGET open_reflex_winlator_shim)
         add_executable(test_android_winlator_shim tests/test_android_winlator_shim.cpp)
-        target_link_libraries(test_android_winlator_shim PRIVATE open_reflex_winlator_shim open_latewarp_provider_vk)
+        target_link_libraries(test_android_winlator_shim PRIVATE open_reflex_winlator_shim open_latewarp_provider_vk open_reflex_vulkan)
         if(MSVC)
             target_compile_options(test_android_winlator_shim PRIVATE /W4 /permissive-)
         else()

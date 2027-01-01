@@ -29,15 +29,19 @@ struct Fit {
 
     bool update(Mat4& pose, int n)
     {
+        double maxDiag = 0.0;
         for (int r = 0; r < n; ++r) {
+            maxDiag = std::max(maxDiag, std::abs(a[r][r]));
             for (int c = r + 1; c < n; ++c) a[c][r] = a[r][c];
         }
+        if (!(maxDiag > 0.0) || !std::isfinite(maxDiag)) return false;
+        const double pivotEps = std::max(1e-15, maxDiag * 1e-10);
         double d[6]{};
         for (int i = 0; i < n; ++i) {
             int pivot = i;
             for (int j = i + 1; j < n; ++j)
                 if (std::abs(a[j][i]) > std::abs(a[pivot][i])) pivot = j;
-            if (std::abs(a[pivot][i]) < 1e-10) return false;
+            if (std::abs(a[pivot][i]) <= pivotEps) return false;
             if (pivot != i) std::swap(a[pivot], a[i]);
             for (int j = i + 1; j < n; ++j) {
                 const double scale = a[j][i] / a[i][i];

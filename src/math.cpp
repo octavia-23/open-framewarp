@@ -61,11 +61,22 @@ bool invertD(const Mat4d& src, Mat4d& dst)
         return false;
     }
 
+    // Row-equilibrate the matrix before Gauss-Jordan so pivot thresholds remain
+    // strictly relative even for large-world-coordinate camera view matrices
+    // (e.g. translations of 1e6 alongside homogeneous column 1.0) or tiny scales.
     double aug[4][8] = {};
     for (int r = 0; r < 4; ++r) {
+        double rowScale = 0.0;
         for (int c = 0; c < 4; ++c) {
-            aug[r][c] = src[static_cast<size_t>(r * 4 + c)];
-            aug[r][c + 4] = (r == c) ? 1.0 : 0.0;
+            rowScale = std::max(rowScale, std::fabs(src[static_cast<size_t>(r * 4 + c)]));
+        }
+        if (rowScale == 0.0 || !std::isfinite(rowScale)) {
+            return false;
+        }
+        const double invScale = 1.0 / rowScale;
+        for (int c = 0; c < 4; ++c) {
+            aug[r][c] = src[static_cast<size_t>(r * 4 + c)] * invScale;
+            aug[r][c + 4] = (r == c) ? invScale : 0.0;
         }
     }
 
@@ -79,7 +90,7 @@ bool invertD(const Mat4d& src, Mat4d& dst)
                 pivotRow = r;
             }
         }
-        if (maxAbs < 1e-12) {
+        if (maxAbs <= 1e-12) {
             return false;
         }
         if (pivotRow != col) {
@@ -357,6 +368,12 @@ double CameraPredictor::Axis::update(double sample, double dt)
     const auto gain = [dt](double hz) {
         return 1.0 - std::exp(-2.0 * kPi * hz * dt);
     };
+    if (!initialized) {
+        last = sample;
+        smooth = sample;
+        derivative = 0.0;
+        initialized = true;
+    }
     derivative += gain(4.0) * ((sample - last) / dt - derivative);
     last = sample;
     const double absDeriv = std::abs(derivative);

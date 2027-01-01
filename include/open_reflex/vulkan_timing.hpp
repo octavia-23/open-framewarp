@@ -17,6 +17,7 @@ public:
     static constexpr uint32_t kMaxBatches = 4;
 
     void reset() { lastNs_ = 0; }
+    void restoreLastSampleNs(uint64_t ns) { if (ns > lastNs_) lastNs_ = ns; }
 
     uint64_t acceptedCount() const { return accepted_; }
     uint64_t lastSampleNs() const { return lastNs_; }
@@ -160,7 +161,17 @@ public:
             if (propDiff || domDiff) {
                 if (propertiesChanged) *propertiesChanged = propDiff;
                 if (domainsChanged) *domainsChanged = domDiff;
-                reset();
+                if (!domDiff) {
+                    // Time domain and calibration anchor are still valid on a
+                    // properties-only counter bump (e.g. minor refresh estimate
+                    // update). Record already-drained reports before returning.
+                    const uint64_t timestamp = now();
+                    for (uint32_t i = 0; i < clamped; ++i)
+                        record(reports[i], domainId, timestamp, expectedDomain, ticksPerSecond,
+                               calibratedLocal, anchorHostNs, anchorLocalNs);
+                } else {
+                    reset();
+                }
                 return VK_SUBOPTIMAL_KHR;
             }
             const uint64_t timestamp = now();
@@ -490,11 +501,14 @@ public:
             return false;
         }
         // Fast path: only timingPropertiesCounter changed (e.g. driver ±1-3 us
-        // refresh estimate update). Keep domain, calibration anchor, and pending count.
+        // refresh estimate update). Keep domain, calibration anchor, clock phase,
+        // and pending count.
         if (!lastDomainsChanged_ && !domainsChangedPending_) {
             period_ = props.refreshDuration;
             pending_ = lastPending_;
             lastPending_ = 0;
+            clock_.restoreLastSampleNs(savedLastNs_);
+            savedLastNs_ = 0;
             return true;
         }
         VkTimeDomainKHR domains[16]{};
@@ -613,6 +627,7 @@ public:
         anchorLocalNs_ = anchorLocal;
         pending_ = lastPending_;
         lastPending_ = 0;
+        savedLastNs_ = 0;
         lastDomainsChanged_ = false;
         domainsChangedPending_ = false;
         return true;
@@ -708,6 +723,7 @@ public:
                 lastDomainsChanged_ = domChanged;
                 domainsChangedPending_ = domChanged;
                 lastPending_ = pending_;
+                savedLastNs_ = domChanged ? 0 : clock_.lastSampleNs();
                 disable();
                 return result;
             }
@@ -780,7 +796,7 @@ private:
     uint32_t id_{};
 #if defined(VK_EXT_present_timing) && VK_EXT_PRESENT_TIMING_SPEC_VERSION >= 3
     uint64_t domain_{}, propertiesCounter_{}, domainsCounter_{}, ticksPerSecond_{};
-    uint64_t anchorHostNs_{}, anchorLocalNs_{};
+    uint64_t anchorHostNs_{}, anchorLocalNs_{}, savedLastNs_{};
     static constexpr uint32_t capacity_ = 16;
     uint32_t pending_{}, lastPending_{};
     VkTimeDomainKHR timeDomain_{VK_TIME_DOMAIN_CLOCK_MONOTONIC_KHR};

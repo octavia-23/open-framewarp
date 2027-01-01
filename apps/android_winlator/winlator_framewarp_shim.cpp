@@ -233,7 +233,9 @@ bool buildImageBarrier(const ImageTransitionSpec& spec,
 
     const VkImageAspectFlags aspect = (spec.aspectMask != 0)
         ? spec.aspectMask
-        : ((spec.role == ImageRole::Depth) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT);
+        : ((spec.role == ImageRole::Depth || spec.role == ImageRole::HistoryDepth)
+               ? VK_IMAGE_ASPECT_DEPTH_BIT
+               : VK_IMAGE_ASPECT_COLOR_BIT);
 
     outBarrier.srcStageMask = srcStage;
     outBarrier.dstStageMask = dstStage;
@@ -271,7 +273,7 @@ bool recordWarpEntryBarriers(VkCommandBuffer cmd,
         return false;
     }
 
-    std::array<ResolvedImageBarrier, 6> resolved{};
+    std::array<ResolvedImageBarrier, 8> resolved{};
     uint32_t count = 0;
 
     auto push = [&](VkImage img, ImageRole role, VkImageLayout oldLayout,
@@ -290,19 +292,23 @@ bool recordWarpEntryBarriers(VkCommandBuffer cmd,
 
     const VkImageAspectFlags depthAspect = VK_IMAGE_ASPECT_DEPTH_BIT |
         (images.depthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
+    const VkImageAspectFlags historyDepthAspect = VK_IMAGE_ASPECT_DEPTH_BIT |
+        (images.historyDepthHasStencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u);
 
     if (!push(images.hudless, ImageRole::Hudless, images.hudlessOldLayout, images.inputTargetLayout) ||
         !push(images.depth, ImageRole::Depth, images.depthOldLayout, images.inputTargetLayout, depthAspect) ||
         !push(images.backbuffer, ImageRole::Backbuffer, images.backbufferOldLayout, images.inputTargetLayout) ||
         !push(images.ui, ImageRole::Ui, images.uiOldLayout, images.inputTargetLayout) ||
         !push(images.noWarpMask, ImageRole::NoWarpMask, images.noWarpMaskOldLayout, images.inputTargetLayout) ||
+        !push(images.historyHudless, ImageRole::HistoryHudless, images.historyHudlessOldLayout, images.inputTargetLayout) ||
+        !push(images.historyDepth, ImageRole::HistoryDepth, images.historyDepthOldLayout, images.inputTargetLayout, historyDepthAspect) ||
         !push(images.output, ImageRole::Output, images.outputOldLayout, VK_IMAGE_LAYOUT_GENERAL)) {
         return false;
     }
 
     VkPipelineStageFlags unionSrcStages = 0;
     VkPipelineStageFlags unionDstStages = 0;
-    std::array<VkImageMemoryBarrier, 6> raw{};
+    std::array<VkImageMemoryBarrier, 8> raw{};
     for (uint32_t i = 0; i < count; ++i) {
         unionSrcStages |= resolved[i].srcStageMask;
         unionDstStages |= resolved[i].dstStageMask;
@@ -530,8 +536,8 @@ bool SwapchainTokenRing::drainAll(const FenceWaitCallback& waitFenceFn,
             }
             continue;
         }
-        // Submitted: wait on fence before retiring.
-        if (slot.fence != VK_NULL_HANDLE && waitFenceFn && !waitFenceFn(slot.fence)) {
+        // Submitted: require both a valid fence and wait callback before retiring.
+        if (slot.fence == VK_NULL_HANDLE || !waitFenceFn || !waitFenceFn(slot.fence)) {
             allDrained = false;
             continue;
         }
@@ -738,6 +744,15 @@ int32_t WinlatorRendererShim::recordWarp(uint32_t imageIndex,
         *outToken = tok;
     }
     return 0;
+}
+
+int32_t WinlatorRendererShim::updateLateLatch(const OpenReflexLatewarpVkToken& token,
+                                              const OpenReflexLatewarpVkMatrices& matrices)
+{
+    if (!provider_ || !api_.updateLateLatch) {
+        return -1;
+    }
+    return api_.updateLateLatch(provider_, &token, &matrices);
 }
 
 bool WinlatorRendererShim::markSubmitted(uint32_t imageIndex, uint64_t tokenId, VkFence fence)

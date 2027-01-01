@@ -508,6 +508,24 @@ void testInvalidAndSingularMatrices()
     CameraState nanCam = ok;
     nanCam.viewToClip.m[0] = std::numeric_limits<float>::quiet_NaN();
     CHECK(!buildWarpMatrices(nanCam, ok, buf));
+
+    // Relative pivot conditioning in invert(): tiny well-conditioned matrix succeeds,
+    // while large-scale nearly rank-deficient matrix is rejected as singular.
+    Mat4 tiny{};
+    tiny.m.fill(0.0f);
+    tiny.at(0, 0) = tiny.at(1, 1) = tiny.at(2, 2) = tiny.at(3, 3) = 1e-13f;
+    Mat4 tinyInv{};
+    CHECK(invert(tiny, tinyInv));
+    CHECK(std::fabs(tinyInv.at(0, 0) - 1e13f) < 1e8f);
+
+    // Row 1 is row 0 perturbed by 1e-14 relative to row scale (1e8) -> singular.
+    Mat4 illScaled = Mat4::identity();
+    illScaled.at(0, 0) = 1e8f;
+    illScaled.at(0, 1) = 1e8f;
+    illScaled.at(1, 0) = 1e8f;
+    illScaled.at(1, 1) = 1e8f;
+    Mat4 illInv{};
+    CHECK(!invert(illScaled, illInv));
 }
 
 void testDepthAtInfinity()

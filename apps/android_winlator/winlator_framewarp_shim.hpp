@@ -62,6 +62,8 @@ enum class ImageRole : uint32_t {
     Ui = 3,
     NoWarpMask = 4,
     Output = 5,
+    HistoryHudless = 6,
+    HistoryDepth = 7,
 };
 
 struct ImageTransitionSpec {
@@ -105,6 +107,13 @@ struct WarpEntryImages {
 
     VkImage noWarpMask = VK_NULL_HANDLE;
     VkImageLayout noWarpMaskOldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkImage historyHudless = VK_NULL_HANDLE;
+    VkImageLayout historyHudlessOldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkImage historyDepth = VK_NULL_HANDLE;
+    VkImageLayout historyDepthOldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bool historyDepthHasStencil = false;
 
     VkImage output = VK_NULL_HANDLE;
     VkImageLayout outputOldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -187,7 +196,8 @@ public:
 
     // Resize / teardown drain:
     //   - Unsubmitted tokens are released via `discardFn`.
-    //   - Submitted tokens wait on `waitFenceFn(slot.fence)` (if non-null) then release via `retireFn`.
+    //   - Submitted tokens require both a non-null fence and `waitFenceFn` returning true
+    //     before release via `retireFn`; otherwise the slot stays live and drainAll returns false.
     // Increments resizeEpoch_ and returns true only when every slot is drained.
     bool drainAll(const FenceWaitCallback& waitFenceFn,
                   const TokenCallback& retireFn,
@@ -293,6 +303,9 @@ public:
                        const OpenReflexLatewarpVkEvalDesc& evalDesc,
                        VkFence submitFence,
                        OpenReflexLatewarpVkToken* outToken);
+
+    int32_t updateLateLatch(const OpenReflexLatewarpVkToken& token,
+                            const OpenReflexLatewarpVkMatrices& matrices);
 
     bool markSubmitted(uint32_t imageIndex, uint64_t tokenId, VkFence fence = VK_NULL_HANDLE);
     bool discardOnSubmitFailure(uint32_t imageIndex, uint64_t tokenId);

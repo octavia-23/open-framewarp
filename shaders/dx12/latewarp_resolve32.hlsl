@@ -145,11 +145,12 @@ float3 inpaintHole(int2 dstPx, uint planeOffset)
         // Background-biased blend: reject foreground hits across depth discontinuities
         // (lower depth25 = farther background; ~0x6000u is ~9% ratio in IEEE-754 float bits).
         uint maxBgD = minD + 0x6000u;
+        float minBgOrd = asfloat(minD << 5u);
         float3 sumColor = float3(0.0, 0.0, 0.0);
         float sumWeight = 0.0;
         uint2 backgroundSrc = uint2(0, 0);
         [unroll] for (uint i = 0u; i < 4u; ++i) {
-            if (i < nHits && hitD[i] <= maxBgD) {
+            if (i < nHits && (hitD[i] <= maxBgD || abs(asfloat(hitD[i] << 5u) - minBgOrd) <= 1e-5)) {
                 uint2 srcPx = unpackScatterCoord(b_Scatter32[hitIdx[i]]);
                 if (hitD[i] == minD) backgroundSrc = srcPx;
                 sumColor += t_Hudless.Load(int3(atlasPixel(srcPx, hudlessRect), 0)).rgb * hitW[i];
@@ -203,7 +204,11 @@ void main(uint3 tid : SV_DispatchThreadID)
         float2 dir = kDir16[h0 & 15u];
         float r = float((h0 >> 4u) & 0xFFFFu) * (1.0 / 65535.0) * ditherRadiusPx;
         int2 off = int2(round(dir * r));
-        if (loadDepthKey(dstPx + off) == 0u || loadDepthKey(dstPx - off) == 0u) {
+        int2 p0 = dstPx + off;
+        int2 p1 = dstPx - off;
+        bool in0 = (p0.x >= 0 && p0.y >= 0 && p0.x < int(outputSize.x) && p0.y < int(outputSize.y));
+        bool in1 = (p1.x >= 0 && p1.y >= 0 && p1.x < int(outputSize.x) && p1.y < int(outputSize.y));
+        if ((in0 && loadDepthKey(p0) == 0u) || (in1 && loadDepthKey(p1) == 0u)) {
             rw_Output[uint2(dstPx) + outputRect.xy] = storeColor(compositePx(dstPx, uint2(dstPx), false));
             return;
         }
